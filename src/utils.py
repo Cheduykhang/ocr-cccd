@@ -318,9 +318,53 @@ ISSUE_LOC = {
 }
 
 # Nhận diện dòng MRZ (TD1, 3 dòng x 30 ký tự) theo nội dung, không theo thứ tự trong mảng.
-MRZ_LINE1_RE = re.compile(r'^ID[A-Z<]{3}')        # IDVNM + số giấy tờ + ...
+#
+# Dòng 1: ID VNM 184009733 5 066184009733 << 9
+#         [0:2] loại giấy tờ, [2:5] quốc gia, [5:14] số giấy tờ (= 9 số cuối số CCCD),
+#         [14] check digit số giấy tờ, [15:27] số CCCD 12 số, [29] check digit số CCCD.
+# OCR hay làm rơi/thừa/nhầm ký tự nên dòng 1 được nhận theo cấu trúc (tiền tố ID ngắn + khối
+# số dài), không cắt theo vị trí cố định.
+MRZ_LINE1_PREFIX_RE = re.compile(r'^[I1L][D0O]?[A-Z<]{0,4}?(?=\d)')  # 'ID' + mã quốc gia (có thể sai)
+MRZ_LINE1_DIGITS_RE = re.compile(r'([0-9OQDUILZSGTB]+)(?:<+([0-9OQDUILZSGTB]+))?')
+MRZ_LINE1_MIN_DIGITS = 18
 MRZ_LINE2_RE = re.compile(r'^\d{7}[MF<]')         # ngày sinh (6) + check (1) + giới tính
 MRZ_LINE3_RE = re.compile(r'^[A-Z<]+$')           # họ tên, chỉ chữ cái và '<'
+MRZ_ISSUING_STATE = 'VNM'
+# id_prob khi số CCCD phải sửa 1 lỗi OCR mới qua kiểm tra (vẫn đủ check digit, nhưng kém chắc
+# hơn bản đọc đúng nguyên văn), để BE phân biệt.
+MRZ_REPAIRED_ID_PROB = 0.9
+# Chữ OCR hay đọc nhầm với số; chỉ áp dụng trong khối số của dòng 1.
+MRZ_DIGIT_CONFUSABLES = str.maketrans({
+    'O': '0', 'Q': '0', 'D': '0', 'U': '0', 'I': '1', 'L': '1',
+    'Z': '2', 'S': '5', 'G': '6', 'T': '7', 'B': '8',
+})
+# Mã tỉnh (3 số đầu số CCCD), Thông tư 59/2021/TT-BCA. Chỉ dùng để kiểm tra id đã phải sửa
+# lỗi OCR, không dùng để chặn id đọc đúng nguyên văn.
+CCCD_PROVINCE_CODES = frozenset({
+    '001', '002', '004', '006', '008', '010', '011', '012', '014', '015', '017', '019', '020',
+    '022', '024', '025', '026', '027', '030', '031', '033', '034', '035', '036', '037', '038',
+    '040', '042', '044', '045', '046', '048', '049', '051', '052', '054', '056', '058', '060',
+    '062', '064', '066', '067', '068', '070', '072', '074', '075', '077', '079', '080', '082',
+    '083', '084', '086', '087', '089', '091', '092', '093', '094', '095', '096',
+})
+
+def _normalize_mrz_line(raw: Optional[str]) -> str:
+    return (raw or '').replace(' ', '').upper()
+
+def _extract_mrz_line1_digits(line: str) -> Optional[Tuple[str, bool]]:
+    """
+    Lấy chuỗi số của dòng 1: số giấy tờ + check + số CCCD (+ check digit số CCCD nếu đọc được).
+    Trả (chuỗi số, có_check_digit_cuối) hoặc None nếu dòng không có cấu trúc của dòng 1.
+    """
+    prefix = MRZ_LINE1_PREFIX_RE.match(line)
+    if not prefix:
+        return None
+    m = MRZ_LINE1_DIGITS_RE.match(line, prefix.end())
+    body = m.group(1).translate(MRZ_DIGIT_CONFUSABLES)
+    tail = (m.group(2) or '').translate(MRZ_DIGIT_CONFUSABLES)
+    if len(body) < MRZ_LINE1_MIN_DIGITS:
+        return None
+    return body + tail, bool(tail)
 
 def classify_mrz_lines(mrz: List[str]) -> Dict[int, str]:
     """
@@ -329,10 +373,10 @@ def classify_mrz_lines(mrz: List[str]) -> Dict[int, str]:
     """
     lines: Dict[int, str] = {}
     for raw in mrz or []:
-        line = (raw or '').replace(' ', '').upper()
+        line = _normalize_mrz_line(raw)
         if not line:
             continue
-        if MRZ_LINE1_RE.match(line):
+        if _extract_mrz_line1_digits(line):
             kind = 1
         elif MRZ_LINE2_RE.match(line):
             kind = 2
@@ -352,8 +396,8 @@ def parse_mrz(mrz: List) -> Dict[str, str]:
     Parse MRZ TD1. Mỗi dòng được parse độc lập: thiếu dòng nào thì chỉ các trường
     của dòng đó là "N/A", các trường khác vẫn có.
 
-    Dòng 1: [2:5] quốc gia cấp, [5:14] số giấy tờ, [14] check, [15:27] số CCCD 12 số
-            ([18] = chữ số thứ 4 của số CCCD: mã thế kỷ sinh + giới tính)
+    Dòng 1: số CCCD lấy qua validate_mrz_id (đã kiểm tra check digit, sửa lỗi OCR nếu chắc chắn);
+            chữ số thứ 4 của số CCCD = mã thế kỷ sinh + giới tính.
     Dòng 2: [0:6] ngày sinh, [6] check, [7] giới tính, [8:14] ngày hết hạn, [14] check,
             [15:18] quốc tịch
     Dòng 3: họ tên
@@ -371,10 +415,13 @@ def parse_mrz(mrz: List) -> Dict[str, str]:
 
     century_code = None
     if line1:
-        if len(line1) >= 27:
-            res["id"] = line1[15:27]
-            century_code = line1[18]
-        res["nationality"] = line1[2:5]
+        mrz_id, _, _ = validate_mrz_id(mrz)
+        if mrz_id:
+            res["id"] = mrz_id
+            century_code = mrz_id[3]
+            res["nationality"] = MRZ_ISSUING_STATE
+        elif re.fullmatch(r'[A-Z]{3}', line1[2:5]):
+            res["nationality"] = line1[2:5]
 
     if line2:
         if century_code is None:
@@ -404,38 +451,85 @@ def mrz_check_digit(text: str) -> str:
         return ord(c) - ord('A') + 10
     return str(sum(value(c) * w for c, w in zip(text, [7, 3, 1] * 20)) % 10)
 
-def validate_mrz_id(mrz: List[str]) -> Tuple[Optional[str], str]:
+def _mrz_line1_candidates(digits: str, length: int):
+    """Các chuỗi dài `length` cách `digits` tối đa 1 phép sửa (thêm/xoá/thay 1 chữ số), kèm số phép sửa."""
+    if len(digits) == length:
+        yield 0, digits
+        for i in range(length):
+            for d in '0123456789':
+                if d != digits[i]:
+                    yield 1, digits[:i] + d + digits[i + 1:]
+    elif len(digits) == length - 1:
+        for i in range(length):
+            for d in '0123456789':
+                yield 1, digits[:i] + d + digits[i:]
+    elif len(digits) == length + 1:
+        for i in range(length + 1):
+            yield 1, digits[:i] + digits[i + 1:]
+
+def _check_mrz_line1_candidate(cand: str, has_tail: bool, line2: Optional[str],
+                               dob_ok: bool, repaired: bool) -> bool:
+    """
+    cand = số giấy tờ (9) + check (1) + số CCCD (12) [+ check digit số CCCD (1)].
+    Bản đọc nguyên văn: qua đủ các check digit đọc được.
+    Bản đã sửa lỗi OCR: thêm điều kiện mã tỉnh hợp lệ, khớp năm sinh/giới tính ở dòng 2,
+    và bắt buộc có check digit số CCCD (phủ cả mã tỉnh mà số giấy tờ không phủ).
+    """
+    doc_number, doc_check, id12 = cand[:9], cand[9], cand[10:22]
+    if mrz_check_digit(doc_number) != doc_check or id12[3:] != doc_number:
+        return False
+    if not has_tail:
+        return not repaired
+    if mrz_check_digit(id12) != cand[22]:
+        return False
+    if line2 and len(line2) >= 30:
+        composite = cand[:22] + '<<' + cand[22] + line2[0:7] + line2[8:15] + line2[18:29]
+        if mrz_check_digit(composite) != line2[29]:
+            return False
+    if repaired:
+        if id12[:3] not in CCCD_PROVINCE_CODES:
+            return False
+        if line2 and dob_ok:
+            if id12[4:6] != line2[0:2]:
+                return False
+            sex = line2[7]
+            if sex in 'MF' and (int(id12[3]) % 2 == 1) != (sex == 'F'):
+                return False
+    return True
+
+def validate_mrz_id(mrz: List[str]) -> Tuple[Optional[str], str, bool]:
     """
     Lấy số CCCD 12 số từ MRZ và kiểm tra trước khi dùng.
-    Trả về (id, "") nếu hợp lệ, hoặc (None, lý do) nếu không.
+    Trả về (id, "", đã_sửa) nếu hợp lệ, hoặc (None, lý do, False) nếu không.
 
-    Dòng 1: [5:14] số giấy tờ (= 9 số cuối của số CCCD), [14] check digit của số giấy tờ,
-            [15:27] số CCCD 12 số.
-    Kiểm tra:
-      1. Số CCCD đủ 12 chữ số.
-      2. Check digit của số giấy tờ khớp.
-      3. 9 số cuối của số CCCD trùng với số giấy tờ.
-      4. Nếu có đủ dòng 2: check digit tổng (dòng 2 [29]) khớp. Bước này phủ cả 3 số đầu
-         (mã tỉnh) của số CCCD, phần mà bước 2-3 không kiểm tra được.
+    Kiểm tra (xem _check_mrz_line1_candidate):
+      1. Check digit số giấy tờ khớp, và số giấy tờ = 9 số cuối số CCCD.
+      2. Check digit số CCCD (dòng 1 [29]) khớp: phủ cả 3 số mã tỉnh.
+      3. Nếu có đủ dòng 2: check digit tổng (dòng 2 [29]) khớp.
+    Nếu bản OCR không qua, thử mọi cách sửa đúng 1 chữ số (rơi, thừa, đọc nhầm). Chỉ nhận
+    khi đúng một số CCCD qua kiểm tra; hai số khác nhau cùng qua thì coi là không chắc, từ chối.
     """
-    lines = classify_mrz_lines(mrz)
-    line1, line2 = lines.get(1), lines.get(2)
-    if not line1:
-        return None, "MRZ line 1 not detected"
-    if len(line1) < 27:
-        return None, "MRZ line 1 incomplete"
-    doc_number, doc_check, id12 = line1[5:14], line1[14], line1[15:27]
-    if not re.fullmatch(r'\d{12}', id12):
-        return None, "MRZ id is not 12 digits"
-    if mrz_check_digit(doc_number) != doc_check:
-        return None, "MRZ document number check digit mismatch"
-    if id12[3:] != doc_number:
-        return None, "MRZ id does not match document number"
-    if line2 and len(line1) >= 30 and len(line2) >= 30:
-        composite = line1[5:30] + line2[0:7] + line2[8:15] + line2[18:29]
-        if mrz_check_digit(composite) != line2[29]:
-            return None, "MRZ composite check digit mismatch"
-    return id12, ""
+    lines = [_normalize_mrz_line(raw) for raw in mrz or []]
+    line2 = next((l for l in lines if MRZ_LINE2_RE.match(l)), None)
+    dob_ok = bool(line2) and mrz_check_digit(line2[0:6]) == line2[6]
+
+    line1_digits = [got for got in map(_extract_mrz_line1_digits, lines) if got]
+    if not line1_digits:
+        return None, "MRZ line 1 not detected", False
+
+    found: Dict[str, int] = {}  # số CCCD -> số phép sửa ít nhất
+    for digits, has_tail in line1_digits:
+        for cost, cand in _mrz_line1_candidates(digits, 23 if has_tail else 22):
+            if _check_mrz_line1_candidate(cand, has_tail, line2, dob_ok, repaired=cost > 0):
+                id12 = cand[10:22]
+                found[id12] = min(cost, found.get(id12, cost))
+    if not found:
+        return None, "MRZ line 1 failed check digits", False
+    best = min(found.values())
+    ids = [id12 for id12, cost in found.items() if cost == best]
+    if len(ids) > 1:
+        return None, "MRZ line 1 ambiguous", False
+    return ids[0], "", best > 0
 
 def validate_front_id(text: Optional[str]) -> Tuple[Optional[str], str]:
     """Số CCCD đọc từ mặt trước phải đúng 12 chữ số (Luật Căn cước 2023, Điều 12)."""
@@ -459,11 +553,13 @@ def ensure_valid_id(data: Dict[str, Any], require_side: str) -> None:
             raise IdNotFoundError(f"front side: {reason}, please recapture the card")
         data['id'] = valid_id
         return
-    valid_id, reason = validate_mrz_id(data.get('mrz') or [])
+    valid_id, reason, repaired = validate_mrz_id(data.get('mrz') or [])
     if valid_id is None:
         raise IdNotFoundError(f"back side: {reason}, please recapture the card")
+    if repaired:
+        logger.info("back side: MRZ id recovered from a 1-character OCR error")  # không ghi số CCCD vào log
     data['id'] = valid_id
-    data['id_prob'] = 1.0
+    data['id_prob'] = MRZ_REPAIRED_ID_PROB if repaired else 1.0
 
 # Từ 01/07/2025 bỏ cấp huyện: địa chỉ trên thẻ CC cấp từ ngày này chỉ còn tỉnh / xã.
 TWO_LEVEL_ADDRESS_FROM = datetime.date(2025, 7, 1)
@@ -599,10 +695,10 @@ def map_text2card(fieldname_text: Dict[str, Dict[str, Any]], require_type: str, 
             data['custAddress'] = split_address(data['address'], two_level)
         if require_side == 'back' and not (data['id'] or '').strip():
             # Chỉ điền id từ MRZ khi đã qua kiểm tra check digit (xem validate_mrz_id).
-            mrz_id, _ = validate_mrz_id(data['mrz'])
+            mrz_id, _, repaired = validate_mrz_id(data['mrz'])
             if mrz_id:
                 data['id'] = mrz_id
-                data['id_prob'] = 1.0
+                data['id_prob'] = MRZ_REPAIRED_ID_PROB if repaired else 1.0
         # Nơi cấp in cố định ở mặt sau, không cần OCR:
         # - CC (mẫu từ 01/07/2024, Thông tư 16/2024/TT-BCA): "BỘ CÔNG AN".
         # - CCCD gắn chip: thẻ in chức danh "CỤC TRƯỞNG CỤC CẢNH SÁT QLHC VỀ TTXH"; trả tên cơ quan
