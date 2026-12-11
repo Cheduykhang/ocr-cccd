@@ -1,6 +1,5 @@
 # Model weights (mounted vào container, không commit)
 *.onnx
-/model/
 
 # Tài liệu Word và file tạm của Office
 *.docx
