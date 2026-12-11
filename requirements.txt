@@ -26,6 +26,10 @@ paddleocr==3.1.0
 # ONNX inference (CPU, matches Dockerfile)
 onnx==1.18.0
 onnxruntime==1.22.0
+
+# Giải mã QR mặt sau thẻ CC (fallback nhanh cho WeChatQRCode; cv2.wechat_qrcode đã có sẵn
+# qua opencv-contrib-python do paddlex kéo theo).
+zxing-cpp==3.2.2
 # For GPU: replace onnxruntime above with onnxruntime-gpu==1.22.0.
 # Install only one ONNX Runtime package.
 
