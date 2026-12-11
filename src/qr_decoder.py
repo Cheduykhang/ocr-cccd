@@ -16,7 +16,7 @@ import os
 import re
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -48,6 +48,19 @@ def expand_box(x_min: int, y_min: int, x_max: int, y_max: int, w: int, h: int,
     """Nới bbox mỗi phía `margin` lần cạnh tương ứng, kẹp trong ảnh w x h."""
     dx, dy = int((x_max - x_min) * margin), int((y_max - y_min) * margin)
     return max(0, x_min - dx), max(0, y_min - dy), min(w, x_max + dx), min(h, y_max + dy)
+
+
+# Tên các trường trong chuỗi QR thẻ CC, theo thứ tự; trường thừa ghi là extra_<vị trí>.
+CC_QR_FIELDS = ('id', 'old_id', 'name', 'dob', 'sex', 'address', 'issue_date')
+
+
+def parse_cc_qr_fields(text: Optional[str]) -> Dict[str, str]:
+    """Tách chuỗi QR thẻ CC thành dict theo CC_QR_FIELDS; bỏ trường rỗng ở cuối."""
+    if not text:
+        return {}
+    parts = [p.strip() for p in text.split('|')]
+    return {(CC_QR_FIELDS[i] if i < len(CC_QR_FIELDS) else f'extra_{i}'): v
+            for i, v in enumerate(parts) if v or i < len(CC_QR_FIELDS)}
 
 
 def parse_cc_qr_id(text: Optional[str], province_codes) -> Optional[str]:
@@ -156,7 +169,6 @@ class QRDecoder:
                 tried += 1
                 text = next((t for t in read() if t and accept(t)), None)
                 if text:
-                    # Không ghi nội dung QR vào log (dữ liệu cá nhân).
                     logger.info(f"QR decoded by step '{name}' ({tried} tries, {time.perf_counter() - start:.3f}s)")
                     return text
         except Exception as e:

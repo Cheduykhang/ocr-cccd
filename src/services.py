@@ -19,7 +19,7 @@ from utils import (
     ensure_valid_id,
     CCCD_PROVINCE_CODES
 )
-from qr_decoder import QRDecoder, expand_box, parse_cc_qr_id
+from qr_decoder import QRDecoder, expand_box, parse_cc_qr_id, parse_cc_qr_fields
 from src.logger import logger
 from exceptions import CardDetectionError, BadCaptureError, TextRegionDetectError, TextExtractError, BadBoxError
 
@@ -282,6 +282,8 @@ class IdCardOCRService:
         """Số CCCD từ QR mặt sau thẻ CC, hoặc None nếu không giải mã được. Không ném lỗi."""
         text = self.qr_decoder.decode(
             qr_crop, card, accept=lambda t: parse_cc_qr_id(t, CCCD_PROVINCE_CODES) is not None)
+        if text:
+            logger.info(f"Extracted QR fields: {parse_cc_qr_fields(text)}")
         return parse_cc_qr_id(text, CCCD_PROVINCE_CODES)
 
     def process_id_card(self, image: Image.Image) -> Dict[str, Any]:
