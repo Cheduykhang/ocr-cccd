@@ -56,11 +56,13 @@ model_paths:
   yolo_det_textcc_model_path: "model/textdet/cc/best.onnx"
   yolo_det_textcccd_model_path: "model/textdet/cccd/best.onnx"
   vietocr_rec_textregion_model_path: "model/vietocr"
+  qrcode_model_path: "model/qrcode"
 ```
-**Hiện tại sử dụng 4 model.**
+**Hiện tại sử dụng 5 model.**
 - Model yolov11n to 4 corner and card detection, format onnx.
 - 2 model yolov11n to text regions detection lần lượt cho thẻ căn cước và căn cước công dân, format onnx.
 - model VietOCR to text recognition, gồm 3 file ONNX (CNN, encoder, decoder).
+- Model WeChatQRCode (OpenCV, ~1MB) để giải mã QR mặt sau thẻ CC, gồm 4 file `detect.prototxt`, `detect.caffemodel`, `sr.prototxt`, `sr.caffemodel`
 
 **Cấu hình nâng cao** trong file `src/configs.py`:
 - Threshold cho IoU và Confidence

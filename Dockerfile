@@ -40,6 +40,7 @@ RUN pip install --no-cache-dir fastapi[standard] "pydantic-settings>=2,<3"
 RUN pip install --no-cache-dir onnx==1.18.0
 # RUN pip install --no-cache-dir onnxruntime-gpu==1.22.0
 RUN pip install --no-cache-dir onnxruntime==1.22.0
+RUN pip install --no-cache-dir zxing-cpp==3.2.2
 
 
 

@@ -16,8 +16,10 @@ from utils import (
     validate_and_crop_card,
     map_text2card,
     correct_image_orientation,
-    ensure_valid_id
+    ensure_valid_id,
+    CCCD_PROVINCE_CODES
 )
+from qr_decoder import QRDecoder, expand_box, parse_cc_qr_id
 from src.logger import logger
 from exceptions import CardDetectionError, BadCaptureError, TextRegionDetectError, TextExtractError, BadBoxError
 
@@ -32,7 +34,8 @@ class IdCardOCRService:
         self,
         yolo_4cornercarddet_model: YOLOv11OnnxRuntime,
         yolo_textregiondet_model: Dict[str, YOLOv11OnnxRuntime],
-        vietocr_rec_model: Tuple
+        vietocr_rec_model: Tuple,
+        qr_decoder: Optional[QRDecoder] = None
     ):
         """Initialize the ID card OCR service.
 
@@ -41,12 +44,14 @@ class IdCardOCRService:
             yolo_textregiondet_model: Dictionary of YOLO models for text region detection.
             paddle_imgrec_model: PaddleOCR model for text recognition.
             vietocr_rec_model: VietOCR model for text recognition.
+            qr_decoder: Bộ giải mã QR mặt sau thẻ CC; None thì chỉ lấy id từ MRZ.
         """
         self.cornercarddet_model = yolo_4cornercarddet_model
         self.textregiondet_model = yolo_textregiondet_model
         self.rec_model = vietocr_rec_model[0]
         self.vocab = vietocr_rec_model[1]
         self.vietocr_cf = vietocr_rec_model[2]
+        self.qr_decoder = qr_decoder
 
         # Initialize thread pool for parallel processing
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -130,8 +135,12 @@ class IdCardOCRService:
                     logger.warning(f"Skipping invalid text region: {x_min},{y_min},{x_max},{y_max}")
                     continue
                     
-                textregion_img = cropped_image[y_min:y_max, x_min:x_max]
                 str_cls = self.CLASS_FIELD_NAME[required_type][classes[j]]
+                if str_cls == 'qr':
+                    # YOLO hay cắt sát làm mất mép QR: nới bbox trước khi cắt để giải mã.
+                    x_min, y_min, x_max, y_max = expand_box(
+                        x_min, y_min, x_max, y_max, cropped_image.shape[1], cropped_image.shape[0])
+                textregion_img = cropped_image[y_min:y_max, x_min:x_max]
                 
                 fieldname_textregion_score.append({
                     'field': str_cls,
@@ -269,6 +278,12 @@ class IdCardOCRService:
             raise TextExtractError(f"Error extracting text: {str(e)}")
             # return {"error": f"Text extraction failed: {str(e)}"}
  
+    def _decode_qr_id(self, qr_crop: Optional[np.ndarray], card: np.ndarray) -> Optional[str]:
+        """Số CCCD từ QR mặt sau thẻ CC, hoặc None nếu không giải mã được. Không ném lỗi."""
+        text = self.qr_decoder.decode(
+            qr_crop, card, accept=lambda t: parse_cc_qr_id(t, CCCD_PROVINCE_CODES) is not None)
+        return parse_cc_qr_id(text, CCCD_PROVINCE_CODES)
+
     def process_id_card(self, image: Image.Image) -> Dict[str, Any]:
         """Process an ID card image and extract information.
 
@@ -300,6 +315,13 @@ class IdCardOCRService:
         )
         logger.info(f'Time for text region detection: {time.time() - start_time:.3f}s')
 
+        # Mặt sau thẻ CC: giải mã QR song song với OCR (chạy trên executor, không chặn bước OCR).
+        qr_future = None
+        if self.qr_decoder is not None and card_type == 'cc' and card_side == 'back':
+            qr_crop = next((r['text_region'] for r in regions if r['field'] == 'qr'), None)
+            qr_future = self.executor.submit(
+                copy_context().run, self._decode_qr_id, qr_crop, cropped_image)
+
         # Extract text from regions (uses parallel processing internally)
         start_time = time.time()
         field_text, face_qr = self._extract_text(
@@ -314,7 +336,12 @@ class IdCardOCRService:
 
         # id được BE lưu vào DB: không có id hợp lệ thì báo lỗi để người dùng chụp lại,
         # không trả về id rỗng hoặc id nghi ngờ.
-        ensure_valid_id(mapped_text, require_side=card_side)
+        qr_id = None
+        if qr_future is not None:
+            start_time = time.time()
+            qr_id = qr_future.result()
+            logger.info(f'Time waiting for QR decode: {time.time() - start_time:.3f}s')
+        ensure_valid_id(mapped_text, require_side=card_side, qr_id=qr_id)
 
         return [mapped_text]
  

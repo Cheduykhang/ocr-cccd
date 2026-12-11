@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     YOLO_DET_TEXTCCCD_MODEL_PATH: str = config['model_paths']['yolo_det_textcccd_model_path']
 
     VIETOCR_REC_TEXTREGION_MODEL_PATH: str = config['model_paths']['vietocr_rec_textregion_model_path']
+    QRCODE_MODEL_PATH: str = config['model_paths'].get('qrcode_model_path', 'model/qrcode')
 
     YOLO_CONF_THRESHOLD_DET_CORNERCARD: float = 0.2
     YOLO_CONF_THRESHOLD_DET_TEXT: float = 0.5

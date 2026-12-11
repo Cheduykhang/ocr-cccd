@@ -621,12 +621,14 @@ def validate_front_id(text: Optional[str]) -> Tuple[Optional[str], str]:
         return None, "id is not 12 digits"  # không đưa số CCCD vào message/log
     return id_text, ""
 
-def ensure_valid_id(data: Dict[str, Any], require_side: str) -> None:
+def ensure_valid_id(data: Dict[str, Any], require_side: str, qr_id: Optional[str] = None) -> None:
     """
     Bảo đảm response có số CCCD 12 số hợp lệ; nếu không thì ném IdNotFoundError
     để router trả errorCode 400 và người dùng chụp lại.
     - Mặt trước: id do OCR đọc phải đúng 12 chữ số.
-    - Mặt sau: id chỉ lấy từ MRZ và phải qua validate_mrz_id.
+    - Mặt sau: ưu tiên id từ QR (thẻ CC, đã kiểm tra 12 số + mã tỉnh): QR có mã sửa lỗi
+      nên giải mã được là đúng, kể cả khi MRZ không đọc được hoặc đọc ra số khác. Không có QR thì
+      id lấy từ MRZ và phải qua validate_mrz_id.
     """
     if require_side == 'front':
         valid_id, reason = validate_front_id(data.get('id'))
@@ -635,6 +637,17 @@ def ensure_valid_id(data: Dict[str, Any], require_side: str) -> None:
         data['id'] = valid_id
         return
     valid_id, reason, edits = validate_mrz_id(data.get('mrz') or [], data.get('home'))
+    if qr_id:
+        # Không ghi số CCCD vào log.
+        if valid_id is None:
+            logger.info(f"back side: id taken from QR, MRZ failed ({reason})")
+        elif valid_id != qr_id:
+            logger.warning(f"back side: QR id differs from MRZ id ({edits} MRZ edits), using QR id")
+        else:
+            logger.info("back side: id taken from QR, matches MRZ")
+        data['id'] = qr_id
+        data['id_prob'] = 1.0
+        return
     if valid_id is None:
         raise IdNotFoundError(f"back side: {reason}, please recapture the card")
     if edits:
@@ -681,11 +694,6 @@ def split_address(address: str, two_level: bool) -> Dict[str, str]:
     """
     Tách chuỗi địa chỉ (các phần cách nhau bằng dấu phẩy) thành custAddress.
     Thiếu phần nào thì để chuỗi rỗng, không ném lỗi.
-
-    2 cấp: "Số 2 nguyễn trãi, Phú Xuân, Tp.Huế"
-        -> province=Tp.Huế, district="", ward=Phú Xuân, street=Số 2 nguyễn trãi
-    3 cấp: "Ấp Kim Quí A, Vân Khánh, An Minh, Kiên Giang"
-        -> province=Kiên Giang, district=An Minh, ward=Vân Khánh, street=Ấp Kim Quí A
     """
     parts = [part.strip() for part in address.split(',') if part.strip()]
     parts.reverse()  # đi từ cấp lớn nhất (tỉnh) xuống

@@ -13,6 +13,7 @@ from src.models import (
     load_vietocronnx_rec_model
 )
 from services import IdCardOCRService
+from qr_decoder import QRDecoder
 from src.yoloOnnxModule.prediction import YOLOv11OnnxRuntime
 
 def get_services() -> Dict[str, Any]:
@@ -42,11 +43,15 @@ def get_services() -> Dict[str, Any]:
         logger.info('Loading VietOCR recognition model')
         vietocr_rec_model = load_vietocronnx_rec_model()
 
+        logger.info('Loading QR decoder')
+        qr_decoder = QRDecoder(settings.QRCODE_MODEL_PATH)
+
         # Initialize OCR service with all models
         resources['ocr_service'] = IdCardOCRService(
             yolo_4cornercarddet_model=yolo_4cornercarddet_model,
             yolo_textregiondet_model=yolo_textregiondet_model,
-            vietocr_rec_model=vietocr_rec_model
+            vietocr_rec_model=vietocr_rec_model,
+            qr_decoder=qr_decoder
         )
         logger.info("All services loaded successfully.")
     except Exception as e:
