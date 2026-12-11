@@ -1,10 +1,12 @@
 import copy
 import datetime
+import difflib
 import re
+import unicodedata
 import numpy as np
 import cv2
 from PIL import Image, ExifTags, ImageOps
-from typing import Optional, Tuple, List, Dict, Any, Union
+from typing import Optional, Tuple, List, Dict, Set, FrozenSet, Any, Union
 from exceptions import (
     BadCaptureError,
     CardDetectionError,
@@ -330,23 +332,75 @@ MRZ_LINE1_MIN_DIGITS = 18
 MRZ_LINE2_RE = re.compile(r'^\d{7}[MF<]')         # ngày sinh (6) + check (1) + giới tính
 MRZ_LINE3_RE = re.compile(r'^[A-Z<]+$')           # họ tên, chỉ chữ cái và '<'
 MRZ_ISSUING_STATE = 'VNM'
-# id_prob khi số CCCD phải sửa 1 lỗi OCR mới qua kiểm tra (vẫn đủ check digit, nhưng kém chắc
-# hơn bản đọc đúng nguyên văn), để BE phân biệt.
-MRZ_REPAIRED_ID_PROB = 0.9
+# Số ký tự tối đa được sửa ở dòng 1 (rơi, thừa, đọc nhầm). Sửa 2 ký tự đòi thêm dòng 2 đầy đủ
+# (check digit tổng + ngày sinh) để bù lại độ chắc.
+MRZ_MAX_REPAIR_EDITS = 2
+# id_prob theo số ký tự phải sửa mới qua kiểm tra (vẫn đủ check digit, nhưng kém chắc hơn bản
+# đọc đúng nguyên văn), để BE phân biệt.
+MRZ_ID_PROB_BY_EDITS = {0: 1.0, 1: 0.9, 2: 0.8}
 # Chữ OCR hay đọc nhầm với số; chỉ áp dụng trong khối số của dòng 1.
 MRZ_DIGIT_CONFUSABLES = str.maketrans({
     'O': '0', 'Q': '0', 'D': '0', 'U': '0', 'I': '1', 'L': '1',
     'Z': '2', 'S': '5', 'G': '6', 'T': '7', 'B': '8',
 })
-# Mã tỉnh (3 số đầu số CCCD), Thông tư 59/2021/TT-BCA. Chỉ dùng để kiểm tra id đã phải sửa
-# lỗi OCR, không dùng để chặn id đọc đúng nguyên văn.
-CCCD_PROVINCE_CODES = frozenset({
-    '001', '002', '004', '006', '008', '010', '011', '012', '014', '015', '017', '019', '020',
-    '022', '024', '025', '026', '027', '030', '031', '033', '034', '035', '036', '037', '038',
-    '040', '042', '044', '045', '046', '048', '049', '051', '052', '054', '056', '058', '060',
-    '062', '064', '066', '067', '068', '070', '072', '074', '075', '077', '079', '080', '082',
-    '083', '084', '086', '087', '089', '091', '092', '093', '094', '095', '096',
-})
+# Mã tỉnh (3 số đầu số CCCD) = tỉnh nơi đăng ký khai sinh, Thông tư 59/2021/TT-BCA.
+CCCD_PROVINCES = {
+    '001': 'Hà Nội', '002': 'Hà Giang', '004': 'Cao Bằng', '006': 'Bắc Kạn', '008': 'Tuyên Quang',
+    '010': 'Lào Cai', '011': 'Điện Biên', '012': 'Lai Châu', '014': 'Sơn La', '015': 'Yên Bái',
+    '017': 'Hòa Bình', '019': 'Thái Nguyên', '020': 'Lạng Sơn', '022': 'Quảng Ninh', '024': 'Bắc Giang',
+    '025': 'Phú Thọ', '026': 'Vĩnh Phúc', '027': 'Bắc Ninh', '030': 'Hải Dương', '031': 'Hải Phòng',
+    '033': 'Hưng Yên', '034': 'Thái Bình', '035': 'Hà Nam', '036': 'Nam Định', '037': 'Ninh Bình',
+    '038': 'Thanh Hóa', '040': 'Nghệ An', '042': 'Hà Tĩnh', '044': 'Quảng Bình', '045': 'Quảng Trị',
+    '046': 'Thừa Thiên Huế', '048': 'Đà Nẵng', '049': 'Quảng Nam', '051': 'Quảng Ngãi', '052': 'Bình Định',
+    '054': 'Phú Yên', '056': 'Khánh Hòa', '058': 'Ninh Thuận', '060': 'Bình Thuận', '062': 'Kon Tum',
+    '064': 'Gia Lai', '066': 'Đắk Lắk', '067': 'Đắk Nông', '068': 'Lâm Đồng', '070': 'Bình Phước',
+    '072': 'Tây Ninh', '074': 'Bình Dương', '075': 'Đồng Nai', '077': 'Bà Rịa Vũng Tàu', '079': 'Hồ Chí Minh',
+    '080': 'Long An', '082': 'Tiền Giang', '083': 'Bến Tre', '084': 'Trà Vinh', '086': 'Vĩnh Long',
+    '087': 'Đồng Tháp', '089': 'An Giang', '091': 'Kiên Giang', '092': 'Cần Thơ', '093': 'Hậu Giang',
+    '094': 'Sóc Trăng', '095': 'Bạc Liêu', '096': 'Cà Mau',
+}
+CCCD_PROVINCE_CODES = frozenset(CCCD_PROVINCES)
+# Từ 01/07/2025 (Nghị quyết 202/2025/QH15) còn 34 tỉnh. Số CCCD giữ mã tỉnh cũ, nên tên tỉnh mới
+# in trên thẻ ứng với mã của mọi tỉnh cũ đã gộp vào.
+MERGED_PROVINCE_CODES = {
+    'Tuyên Quang': ('008', '002'), 'Lào Cai': ('010', '015'), 'Thái Nguyên': ('019', '006'),
+    'Phú Thọ': ('025', '026', '017'), 'Bắc Ninh': ('027', '024'), 'Hưng Yên': ('033', '034'),
+    'Hải Phòng': ('031', '030'), 'Ninh Bình': ('037', '035', '036'), 'Quảng Trị': ('045', '044'),
+    'Huế': ('046',), 'Đà Nẵng': ('048', '049'), 'Quảng Ngãi': ('051', '062'), 'Gia Lai': ('064', '052'),
+    'Khánh Hòa': ('056', '058'), 'Lâm Đồng': ('068', '067', '060'), 'Đắk Lắk': ('066', '054'),
+    'Hồ Chí Minh': ('079', '074', '077'), 'Đồng Nai': ('075', '070'), 'Tây Ninh': ('072', '080'),
+    'Cần Thơ': ('092', '094', '093'), 'Vĩnh Long': ('086', '083', '084'), 'Đồng Tháp': ('087', '082'),
+    'Cà Mau': ('096', '095'), 'An Giang': ('089', '091'),
+}
+
+def _normalize_place_name(text: str) -> str:
+    """Bỏ dấu, chữ thường, chỉ giữ chữ và số; bỏ tiền tố 'tỉnh', 'thành phố', 'tp'."""
+    text = unicodedata.normalize('NFD', text.replace('Đ', 'D').replace('đ', 'd'))
+    text = re.sub(r'[^a-z0-9]', '', ''.join(c for c in text if not unicodedata.combining(c)).lower())
+    return re.sub(r'^(tinh|thanhpho|tp)', '', text)
+
+_PROVINCE_NAME_TO_CODES: Dict[str, FrozenSet[str]] = {}
+for _code, _name in CCCD_PROVINCES.items():
+    _PROVINCE_NAME_TO_CODES.setdefault(_normalize_place_name(_name), frozenset())
+    _PROVINCE_NAME_TO_CODES[_normalize_place_name(_name)] |= {_code}
+for _name, _codes in MERGED_PROVINCE_CODES.items():
+    _PROVINCE_NAME_TO_CODES.setdefault(_normalize_place_name(_name), frozenset())
+    _PROVINCE_NAME_TO_CODES[_normalize_place_name(_name)] |= set(_codes)
+
+def province_codes_from_place(place: Optional[str]) -> Optional[FrozenSet[str]]:
+    """
+    Các mã tỉnh có thể ứng với nơi đăng ký khai sinh (phần sau dấu phẩy cuối, vd. '..., Phú Thọ').
+    Chịu được lỗi OCR nhẹ ở tên tỉnh; trả None nếu không nhận ra tỉnh.
+    """
+    if not place:
+        return None
+    name = _normalize_place_name(place.split(',')[-1])
+    if not name:
+        return None
+    if name in _PROVINCE_NAME_TO_CODES:
+        return _PROVINCE_NAME_TO_CODES[name]
+    close = difflib.get_close_matches(name, _PROVINCE_NAME_TO_CODES, n=1, cutoff=0.85)
+    return _PROVINCE_NAME_TO_CODES[close[0]] if close else None
 
 def _normalize_mrz_line(raw: Optional[str]) -> str:
     return (raw or '').replace(' ', '').upper()
@@ -391,12 +445,13 @@ def classify_mrz_lines(mrz: List[str]) -> Dict[int, str]:
         lines[kind] = line
     return lines
 
-def parse_mrz(mrz: List) -> Dict[str, str]:
+def parse_mrz(mrz: List, birth_place: Optional[str] = None) -> Dict[str, str]:
     """
     Parse MRZ TD1. Mỗi dòng được parse độc lập: thiếu dòng nào thì chỉ các trường
     của dòng đó là "N/A", các trường khác vẫn có.
 
-    Dòng 1: số CCCD lấy qua validate_mrz_id (đã kiểm tra check digit, sửa lỗi OCR nếu chắc chắn);
+    Dòng 1: số CCCD lấy qua validate_mrz_id (đã kiểm tra check digit, sửa lỗi OCR nếu chắc chắn;
+            birth_place là nơi đăng ký khai sinh mặt sau, dùng làm gợi ý mã tỉnh);
             chữ số thứ 4 của số CCCD = mã thế kỷ sinh + giới tính.
     Dòng 2: [0:6] ngày sinh, [6] check, [7] giới tính, [8:14] ngày hết hạn, [14] check,
             [15:18] quốc tịch
@@ -415,7 +470,7 @@ def parse_mrz(mrz: List) -> Dict[str, str]:
 
     century_code = None
     if line1:
-        mrz_id, _, _ = validate_mrz_id(mrz)
+        mrz_id, _, _ = validate_mrz_id(mrz, birth_place)
         if mrz_id:
             res["id"] = mrz_id
             century_code = mrz_id[3]
@@ -451,35 +506,51 @@ def mrz_check_digit(text: str) -> str:
         return ord(c) - ord('A') + 10
     return str(sum(value(c) * w for c, w in zip(text, [7, 3, 1] * 20)) % 10)
 
-def _mrz_line1_candidates(digits: str, length: int):
-    """Các chuỗi dài `length` cách `digits` tối đa 1 phép sửa (thêm/xoá/thay 1 chữ số), kèm số phép sửa."""
-    if len(digits) == length:
-        yield 0, digits
-        for i in range(length):
-            for d in '0123456789':
-                if d != digits[i]:
-                    yield 1, digits[:i] + d + digits[i + 1:]
-    elif len(digits) == length - 1:
-        for i in range(length):
-            for d in '0123456789':
-                yield 1, digits[:i] + d + digits[i:]
-    elif len(digits) == length + 1:
-        for i in range(length + 1):
-            yield 1, digits[:i] + digits[i + 1:]
+def _digit_edits1(s: str):
+    """Mọi chuỗi cách `s` đúng 1 phép sửa: thêm, xoá hoặc thay 1 chữ số."""
+    for i in range(len(s) + 1):
+        for d in '0123456789':
+            yield s[:i] + d + s[i:]
+    for i in range(len(s)):
+        yield s[:i] + s[i + 1:]
+        for d in '0123456789':
+            if d != s[i]:
+                yield s[:i] + d + s[i + 1:]
+
+def _mrz_line1_candidates(digits: str, length: int, edits: int) -> Set[str]:
+    """Các chuỗi dài `length` cách `digits` đúng `edits` phép sửa (khoảng cách Levenshtein)."""
+    seen = {digits}
+    frontier = {digits}
+    for step in range(edits):
+        remaining = edits - step - 1
+        nxt = set()
+        for s in frontier:
+            for t in _digit_edits1(s):
+                # Bỏ nhánh không thể về đúng độ dài với số phép sửa còn lại.
+                if t not in seen and abs(len(t) - length) <= remaining:
+                    nxt.add(t)
+        seen |= nxt
+        frontier = nxt
+    return {s for s in frontier if len(s) == length}
 
 def _check_mrz_line1_candidate(cand: str, has_tail: bool, line2: Optional[str],
-                               dob_ok: bool, repaired: bool) -> bool:
+                               dob_ok: bool, edits: int) -> bool:
     """
     cand = số giấy tờ (9) + check (1) + số CCCD (12) [+ check digit số CCCD (1)].
     Bản đọc nguyên văn: qua đủ các check digit đọc được.
     Bản đã sửa lỗi OCR: thêm điều kiện mã tỉnh hợp lệ, khớp năm sinh/giới tính ở dòng 2,
     và bắt buộc có check digit số CCCD (phủ cả mã tỉnh mà số giấy tờ không phủ).
+    Sửa từ 2 ký tự: bắt buộc thêm dòng 2 đầy đủ, check digit ngày sinh đúng và check digit
+    tổng khớp, để mọi ký tự của số CCCD được ít nhất 2 phép kiểm tra độc lập phủ.
     """
+    repaired = edits > 0
     doc_number, doc_check, id12 = cand[:9], cand[9], cand[10:22]
     if mrz_check_digit(doc_number) != doc_check or id12[3:] != doc_number:
         return False
     if not has_tail:
         return not repaired
+    if edits >= 2 and not (line2 and len(line2) >= 30 and dob_ok):
+        return False
     if mrz_check_digit(id12) != cand[22]:
         return False
     if line2 and len(line2) >= 30:
@@ -497,17 +568,24 @@ def _check_mrz_line1_candidate(cand: str, has_tail: bool, line2: Optional[str],
                 return False
     return True
 
-def validate_mrz_id(mrz: List[str]) -> Tuple[Optional[str], str, bool]:
+def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[Optional[str], str, int]:
     """
     Lấy số CCCD 12 số từ MRZ và kiểm tra trước khi dùng.
-    Trả về (id, "", đã_sửa) nếu hợp lệ, hoặc (None, lý do, False) nếu không.
+    Trả về (id, "", số_ký_tự_đã_sửa) nếu hợp lệ, hoặc (None, lý do, 0) nếu không.
 
     Kiểm tra (xem _check_mrz_line1_candidate):
       1. Check digit số giấy tờ khớp, và số giấy tờ = 9 số cuối số CCCD.
       2. Check digit số CCCD (dòng 1 [29]) khớp: phủ cả 3 số mã tỉnh.
       3. Nếu có đủ dòng 2: check digit tổng (dòng 2 [29]) khớp.
-    Nếu bản OCR không qua, thử mọi cách sửa đúng 1 chữ số (rơi, thừa, đọc nhầm). Chỉ nhận
-    khi đúng một số CCCD qua kiểm tra; hai số khác nhau cùng qua thì coi là không chắc, từ chối.
+    Nếu bản OCR không qua, thử sửa lần lượt 1 rồi 2 chữ số (rơi, thừa, đọc nhầm), dừng ở mức
+    sửa ít nhất có kết quả. Chỉ nhận khi ở mức đó đúng một số CCCD qua kiểm tra; hai số khác
+    nhau cùng qua thì coi là không chắc, từ chối.
+
+    birth_place (nơi đăng ký khai sinh in ở mặt sau thẻ CC, không bắt buộc) cho biết mã tỉnh:
+      - nhiều số cùng qua kiểm tra mà chỉ một số có mã tỉnh khớp thì chọn số đó;
+      - bản sửa 2 ký tự phải có mã tỉnh khớp (khi nhận ra được tỉnh).
+    Không dùng nó để loại số đọc nguyên văn hoặc chỉ sửa 1 ký tự: mã tỉnh có thể khác nơi
+    khai sinh (cấp số theo nơi đăng ký khai sinh cũ, OCR đọc sai tên tỉnh...).
     """
     lines = [_normalize_mrz_line(raw) for raw in mrz or []]
     line2 = next((l for l in lines if MRZ_LINE2_RE.match(l)), None)
@@ -515,21 +593,24 @@ def validate_mrz_id(mrz: List[str]) -> Tuple[Optional[str], str, bool]:
 
     line1_digits = [got for got in map(_extract_mrz_line1_digits, lines) if got]
     if not line1_digits:
-        return None, "MRZ line 1 not detected", False
+        return None, "MRZ line 1 not detected", 0
 
-    found: Dict[str, int] = {}  # số CCCD -> số phép sửa ít nhất
-    for digits, has_tail in line1_digits:
-        for cost, cand in _mrz_line1_candidates(digits, 23 if has_tail else 22):
-            if _check_mrz_line1_candidate(cand, has_tail, line2, dob_ok, repaired=cost > 0):
-                id12 = cand[10:22]
-                found[id12] = min(cost, found.get(id12, cost))
-    if not found:
-        return None, "MRZ line 1 failed check digits", False
-    best = min(found.values())
-    ids = [id12 for id12, cost in found.items() if cost == best]
-    if len(ids) > 1:
-        return None, "MRZ line 1 ambiguous", False
-    return ids[0], "", best > 0
+    expected_provinces = province_codes_from_place(birth_place)
+    for edits in range(MRZ_MAX_REPAIR_EDITS + 1):
+        found: Set[str] = set()
+        for digits, has_tail in line1_digits:
+            for cand in _mrz_line1_candidates(digits, 23 if has_tail else 22, edits):
+                if _check_mrz_line1_candidate(cand, has_tail, line2, dob_ok, edits):
+                    found.add(cand[10:22])
+        if expected_provinces:
+            matching = {id12 for id12 in found if id12[:3] in expected_provinces}
+            if edits >= 2 or len(matching) == 1:
+                found = matching
+        if len(found) > 1:
+            return None, "MRZ line 1 ambiguous", 0
+        if found:
+            return found.pop(), "", edits
+    return None, "MRZ line 1 failed check digits", 0
 
 def validate_front_id(text: Optional[str]) -> Tuple[Optional[str], str]:
     """Số CCCD đọc từ mặt trước phải đúng 12 chữ số (Luật Căn cước 2023, Điều 12)."""
@@ -553,13 +634,13 @@ def ensure_valid_id(data: Dict[str, Any], require_side: str) -> None:
             raise IdNotFoundError(f"front side: {reason}, please recapture the card")
         data['id'] = valid_id
         return
-    valid_id, reason, repaired = validate_mrz_id(data.get('mrz') or [])
+    valid_id, reason, edits = validate_mrz_id(data.get('mrz') or [], data.get('home'))
     if valid_id is None:
         raise IdNotFoundError(f"back side: {reason}, please recapture the card")
-    if repaired:
-        logger.info("back side: MRZ id recovered from a 1-character OCR error")  # không ghi số CCCD vào log
+    if edits:
+        logger.info(f"back side: MRZ id recovered from a {edits}-character OCR error")  # không ghi số CCCD vào log
     data['id'] = valid_id
-    data['id_prob'] = MRZ_REPAIRED_ID_PROB if repaired else 1.0
+    data['id_prob'] = MRZ_ID_PROB_BY_EDITS[edits]
 
 # Từ 01/07/2025 bỏ cấp huyện: địa chỉ trên thẻ CC cấp từ ngày này chỉ còn tỉnh / xã.
 TWO_LEVEL_ADDRESS_FROM = datetime.date(2025, 7, 1)
@@ -685,9 +766,11 @@ def map_text2card(fieldname_text: Dict[str, Dict[str, Any]], require_type: str, 
                 data[target_field+'_prob'] = score
                 average_score+=score
                 cnt+=1
-                # Parse cả khi thiếu dòng: parse_mrz tự nhận diện từng dòng theo nội dung.
-                if target_field == 'mrz' and len(data['mrz']) >= 1:
-                    data['mrz_details'] = parse_mrz(data['mrz'])
+        # Parse MRZ sau vòng lặp để có nơi đăng ký khai sinh ('home', chỉ mặt sau thẻ CC) làm gợi ý mã tỉnh.
+        # Parse cả khi thiếu dòng: parse_mrz tự nhận diện từng dòng theo nội dung.
+        birth_place = data.get('home') if require_side == 'back' else None
+        if data.get('mrz'):
+            data['mrz_details'] = parse_mrz(data['mrz'], birth_place)
         # Tách custAddress sau vòng lặp, vì cần cả address lẫn issue_date,
         # mà thứ tự các trường trong fieldname_text không cố định.
         if data['address']:
@@ -695,10 +778,10 @@ def map_text2card(fieldname_text: Dict[str, Dict[str, Any]], require_type: str, 
             data['custAddress'] = split_address(data['address'], two_level)
         if require_side == 'back' and not (data['id'] or '').strip():
             # Chỉ điền id từ MRZ khi đã qua kiểm tra check digit (xem validate_mrz_id).
-            mrz_id, _, repaired = validate_mrz_id(data['mrz'])
+            mrz_id, _, edits = validate_mrz_id(data['mrz'], birth_place)
             if mrz_id:
                 data['id'] = mrz_id
-                data['id_prob'] = MRZ_REPAIRED_ID_PROB if repaired else 1.0
+                data['id_prob'] = MRZ_ID_PROB_BY_EDITS[edits]
         # Nơi cấp in cố định ở mặt sau, không cần OCR:
         # - CC (mẫu từ 01/07/2024, Thông tư 16/2024/TT-BCA): "BỘ CÔNG AN".
         # - CCCD gắn chip: thẻ in chức danh "CỤC TRƯỞNG CỤC CẢNH SÁT QLHC VỀ TTXH"; trả tên cơ quan
