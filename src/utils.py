@@ -329,6 +329,8 @@ ISSUE_LOC = {
 MRZ_LINE1_PREFIX_RE = re.compile(r'^[I1L][D0O]?[A-Z<]{0,4}?(?=\d)')  # 'ID' + mã quốc gia (có thể sai)
 MRZ_LINE1_DIGITS_RE = re.compile(r'([0-9OQDUILZSGTB]+)(?:<+([0-9OQDUILZSGTB]+))?')
 MRZ_LINE1_MIN_DIGITS = 18
+# Dòng 1 mất tiền tố 'IDVNM' chỉ nhận khi khối số gần đủ 22 số (9 + 1 + 12).
+MRZ_LINE1_NO_PREFIX_MIN_DIGITS = 20
 MRZ_LINE2_RE = re.compile(r'^\d{7}[MF<]')         # ngày sinh (6) + check (1) + giới tính
 MRZ_LINE3_RE = re.compile(r'^[A-Z<]+$')           # họ tên, chỉ chữ cái và '<'
 MRZ_ISSUING_STATE = 'VNM'
@@ -409,14 +411,19 @@ def _extract_mrz_line1_digits(line: str) -> Optional[Tuple[str, bool]]:
     """
     Lấy chuỗi số của dòng 1: số giấy tờ + check + số CCCD (+ check digit số CCCD nếu đọc được).
     Trả (chuỗi số, có_check_digit_cuối) hoặc None nếu dòng không có cấu trúc của dòng 1.
+    OCR có thể làm rơi cả tiền tố 'IDVNM': khi đó chỉ nhận nếu khối số đủ dài và có '<' theo sau,
+    để không lẫn với dòng 2 (dòng 2 chỉ có 7 số trước chữ giới tính).
     """
     prefix = MRZ_LINE1_PREFIX_RE.match(line)
-    if not prefix:
+    m = MRZ_LINE1_DIGITS_RE.match(line, prefix.end() if prefix else 0)
+    if not m:
         return None
-    m = MRZ_LINE1_DIGITS_RE.match(line, prefix.end())
     body = m.group(1).translate(MRZ_DIGIT_CONFUSABLES)
     tail = (m.group(2) or '').translate(MRZ_DIGIT_CONFUSABLES)
     if len(body) < MRZ_LINE1_MIN_DIGITS:
+        return None
+    if not prefix and (len(body) < MRZ_LINE1_NO_PREFIX_MIN_DIGITS or m.end(1) >= len(line)
+                       or line[m.end(1)] != '<'):
         return None
     return body + tail, bool(tail)
 
@@ -506,111 +513,200 @@ def mrz_check_digit(text: str) -> str:
         return ord(c) - ord('A') + 10
     return str(sum(value(c) * w for c, w in zip(text, [7, 3, 1] * 20)) % 10)
 
-def _digit_edits1(s: str):
-    """Mọi chuỗi cách `s` đúng 1 phép sửa: thêm, xoá hoặc thay 1 chữ số."""
-    for i in range(len(s) + 1):
-        for d in '0123456789':
-            yield s[:i] + d + s[i:]
-    for i in range(len(s)):
-        yield s[:i] + s[i + 1:]
-        for d in '0123456789':
-            if d != s[i]:
-                yield s[:i] + d + s[i + 1:]
+# Dòng 2: ngày sinh (6) + check + giới tính + ngày hết hạn (6) + check + 'VNM' + '<' x 11 + check tổng.
+# Nhận cả khi OCR làm rơi/thừa 1 số ở ngày sinh (5-8 số trước chữ giới tính).
+MRZ_LINE2_LOOSE_RE = re.compile(r'^(\d{5,8})([MF])(\d{7})')
+MRZ_LINE2_COMPOSITE_RE = re.compile(r'<(\d)$')
 
-def _mrz_line1_candidates(digits: str, length: int, edits: int) -> Set[str]:
-    """Các chuỗi dài `length` cách `digits` đúng `edits` phép sửa (khoảng cách Levenshtein)."""
-    seen = {digits}
-    frontier = {digits}
-    for step in range(edits):
-        remaining = edits - step - 1
-        nxt = set()
-        for s in frontier:
-            for t in _digit_edits1(s):
-                # Bỏ nhánh không thể về đúng độ dài với số phép sửa còn lại.
-                if t not in seen and abs(len(t) - length) <= remaining:
-                    nxt.add(t)
-        seen |= nxt
-        frontier = nxt
-    return {s for s in frontier if len(s) == length}
 
-def _check_mrz_line1_candidate(cand: str, has_tail: bool, line2: Optional[str],
-                               dob_ok: bool, edits: int) -> bool:
+def _levenshtein_rows(a: str, b: str, row: List[int]) -> List[int]:
+    """Chạy tiếp bảng Levenshtein qua chuỗi `a` từ hàng `row`; trả hàng cuối (chi phí với b[:j])."""
+    for ca in a:
+        cur = [row[0] + 1]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(row[j] + 1, cur[j - 1] + 1, row[j - 1] + (ca != cb)))
+        row = cur
+    return row
+
+
+def _within_one_edit(a: str, b: str) -> bool:
+    """a và b cách nhau tối đa 1 phép thêm/xoá/thay, O(n)."""
+    if len(a) > len(b):
+        a, b = b, a
+    if len(b) - len(a) > 1:
+        return False
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:]
+    return a[i:] == b[i + 1:]
+
+
+def _parse_mrz_line2(lines: List[str], doc_number: str) -> Optional[Dict[str, str]]:
     """
-    cand = số giấy tờ (9) + check (1) + số CCCD (12) [+ check digit số CCCD (1)].
-    Bản đọc nguyên văn: qua đủ các check digit đọc được.
-    Bản đã sửa lỗi OCR: thêm điều kiện mã tỉnh hợp lệ, khớp năm sinh/giới tính ở dòng 2,
-    và bắt buộc có check digit số CCCD (phủ cả mã tỉnh mà số giấy tờ không phủ).
-    Sửa từ 2 ký tự: bắt buộc thêm dòng 2 đầy đủ, check digit ngày sinh đúng và check digit
-    tổng khớp, để mọi ký tự của số CCCD được ít nhất 2 phép kiểm tra độc lập phủ.
+    Đọc dòng 2 để lấy check digit tổng. Trả None nếu không tin được (thiếu, check digit ngày
+    sinh / hết hạn sai mà không sửa được).
+    Ngày sinh bị đọc sai/rơi 1 số được dựng lại từ 2 nguồn độc lập rồi đối chiếu check digit:
+    năm sinh = số thứ 2-3 của số giấy tờ (dòng 1), ngày/tháng = ngày/tháng hết hạn (thẻ hết hạn
+    đúng ngày sinh nhật ở tuổi 25/40/60).
     """
-    repaired = edits > 0
-    doc_number, doc_check, id12 = cand[:9], cand[9], cand[10:22]
-    if mrz_check_digit(doc_number) != doc_check or id12[3:] != doc_number:
-        return False
-    if not has_tail:
-        return not repaired
-    if edits >= 2 and not (line2 and len(line2) >= 30 and dob_ok):
-        return False
-    if mrz_check_digit(id12) != cand[22]:
-        return False
-    if line2 and len(line2) >= 30:
-        composite = cand[:22] + '<<' + cand[22] + line2[0:7] + line2[8:15] + line2[18:29]
-        if mrz_check_digit(composite) != line2[29]:
-            return False
-    if repaired:
-        if id12[:3] not in CCCD_PROVINCE_CODES:
-            return False
-        if line2 and dob_ok:
-            if id12[4:6] != line2[0:2]:
-                return False
-            sex = line2[7]
-            if sex in 'MF' and (int(id12[3]) % 2 == 1) != (sex == 'F'):
-                return False
-    return True
+    for line in lines:
+        m = MRZ_LINE2_LOOSE_RE.match(line)
+        if not m:
+            continue
+        dob_part, sex, doe_part = m.groups()
+        doe, doe_check = doe_part[:6], doe_part[6]
+        if mrz_check_digit(doe) != doe_check:
+            return None
+        dob, dob_check = dob_part[:6], dob_part[6:7]
+        if len(dob_part) != 7 or mrz_check_digit(dob) != dob_check:
+            rebuilt = doc_number[1:3] + doe[2:6]
+            rebuilt_part = rebuilt + mrz_check_digit(rebuilt)
+            if dob_part[-1] != rebuilt_part[-1] or not _within_one_edit(rebuilt_part, dob_part):
+                return None
+            dob, dob_check = rebuilt, rebuilt_part[-1]
+        comp = MRZ_LINE2_COMPOSITE_RE.search(line)
+        return {'dob': dob, 'dob_check': dob_check, 'sex': sex, 'doe': doe, 'doe_check': doe_check,
+                'composite': comp.group(1) if comp else ''}
+    return None
+
+
+def _digit_neighbors9(region: str):
+    """Các chuỗi 9 số cách `region` (dài 8-10) đúng 1 phép sửa."""
+    if len(region) == 9:
+        for i in range(9):
+            for d in '0123456789':
+                if d != region[i]:
+                    yield region[:i] + d + region[i + 1:]
+    elif len(region) == 10:
+        for i in range(10):
+            yield region[:i] + region[i + 1:]
+    elif len(region) == 8:
+        for i in range(9):
+            for d in '0123456789':
+                yield region[:i] + d + region[i:]
+
+
+def _mrz_doc_number_candidates(body: str) -> Set[str]:
+    """
+    Số giấy tờ D (9 số) xuất hiện 2 lần ở dòng 1: đầu khối số và cuối khối số.
+    Với tối đa 2 lỗi OCR ở khối số, hoặc có một bản D đọc đúng nguyên văn, hoặc mỗi bản sai đúng
+    1 ký tự. Nên ứng viên = 2 bản nguyên văn, cộng (khi 2 bản khác nhau) các chuỗi cách bản đầu
+    1 phép sửa mà cũng cách bản cuối tối đa 1 phép sửa.
+    """
+    if len(body) < 9:
+        return set()
+    first, last = body[:9], body[-9:]
+    out = {first, last}
+    if first != last:
+        last_regions = [body[-n:] for n in (8, 9, 10) if len(body) >= n]
+        for region in (body[:n] for n in (8, 9, 10) if len(body) >= n):
+            for doc in _digit_neighbors9(region):
+                if doc not in out and any(_within_one_edit(doc, r) for r in last_regions):
+                    out.add(doc)
+    return out
+
 
 def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[Optional[str], str, int]:
     """
     Lấy số CCCD 12 số từ MRZ và kiểm tra trước khi dùng.
-    Trả về (id, "", số_ký_tự_đã_sửa) nếu hợp lệ, hoặc (None, lý do, 0) nếu không.
+    Trả về (id, "", điểm_lệch) nếu hợp lệ, hoặc (None, lý do, 0) nếu không. điểm_lệch (0-2)
+    là số ký tự OCR phải coi là đọc sai, dùng cho id_prob (MRZ_ID_PROB_BY_EDITS).
 
-    Kiểm tra (xem _check_mrz_line1_candidate):
-      1. Check digit số giấy tờ khớp, và số giấy tờ = 9 số cuối số CCCD.
-      2. Check digit số CCCD (dòng 1 [29]) khớp: phủ cả 3 số mã tỉnh.
-      3. Nếu có đủ dòng 2: check digit tổng (dòng 2 [29]) khớp.
-    Nếu bản OCR không qua, thử sửa lần lượt 1 rồi 2 chữ số (rơi, thừa, đọc nhầm), dừng ở mức
-    sửa ít nhất có kết quả. Chỉ nhận khi ở mức đó đúng một số CCCD qua kiểm tra; hai số khác
-    nhau cùng qua thì coi là không chắc, từ chối.
+    Dòng 1 có cấu trúc: D(9) c1 P(3) D(9) << c2, với D = số giấy tờ, c1 = check(D), P = mã tỉnh,
+    số CCCD = P + D, c2 = check(P + D); dòng 2 có check tổng c3 phủ cả dòng 1.
+    Vì vậy ứng viên chỉ cần (D, P): D lấy từ 2 bản trong dòng 1, P là mã tỉnh hợp lệ hoặc 3 số
+    OCR đọc được. Mỗi ứng viên được chấm:
+      b = số ký tự lệch (Levenshtein) giữa khối số dựng lại D c1 P D và khối số OCR (tối đa 2);
+      k = số check digit đọc được nhưng không khớp (c2; c3 nếu dòng 2 tin được).
+    Lưu ý: c3 chứa cả c2 nên chỉ ràng buộc mã tỉnh rất yếu (hệ số chẵn), không coi là kiểm tra
+    độc lập thứ hai cho mã tỉnh.
+
+    Nhận ứng viên có điểm b + k nhỏ nhất khi nó DUY NHẤT và:
+      - k = 0, b <= 2: mọi check digit đọc được đều khớp (b = 2 đòi thêm dòng 2 tin được);
+      - hoặc b = 0, k = 1: khối số đọc nguyên văn, chỉ 1 check digit bị đọc sai (OCR hay đọc nhầm
+        ký tự cuối dòng thành '0'), check còn lại vẫn khớp.
+    Không đọc được c2 thì chỉ nhận bản nguyên văn.
+    Nếu bản đọc nguyên văn tự nhất quán (2 bản D trùng nhau, c1 đúng, mã tỉnh hợp lệ) thì bản phải
+    sửa khối số chỉ được nhận khi điểm thấp hơn nó ít nhất 2: một mã tỉnh khác có thể "giải thích"
+    được các check digit đọc sai, trong khi thực tế OCR chỉ đọc sai check digit.
+    Ứng viên phải sửa (điểm > 0) phải có mã tỉnh hợp lệ và khớp năm sinh/giới tính ở dòng 2.
 
     birth_place (nơi đăng ký khai sinh in ở mặt sau thẻ CC, không bắt buộc) cho biết mã tỉnh:
-      - nhiều số cùng qua kiểm tra mà chỉ một số có mã tỉnh khớp thì chọn số đó;
-      - bản sửa 2 ký tự phải có mã tỉnh khớp (khi nhận ra được tỉnh).
-    Không dùng nó để loại số đọc nguyên văn hoặc chỉ sửa 1 ký tự: mã tỉnh có thể khác nơi
-    khai sinh (cấp số theo nơi đăng ký khai sinh cũ, OCR đọc sai tên tỉnh...).
+      - nhiều số cùng điểm tốt nhất mà chỉ một số có mã tỉnh khớp thì chọn số đó;
+      - bản điểm 2 phải có mã tỉnh khớp (khi nhận ra được tỉnh).
     """
     lines = [_normalize_mrz_line(raw) for raw in mrz or []]
-    line2 = next((l for l in lines if MRZ_LINE2_RE.match(l)), None)
-    dob_ok = bool(line2) and mrz_check_digit(line2[0:6]) == line2[6]
-
     line1_digits = [got for got in map(_extract_mrz_line1_digits, lines) if got]
     if not line1_digits:
         return None, "MRZ line 1 not detected", 0
 
+    # số CCCD -> (điểm, b, nhận_được); giữ cả ứng viên không đủ điều kiện nhận để làm đối thủ.
+    cands: Dict[str, Tuple[int, int, bool]] = {}
+    for digits, has_tail in line1_digits:
+        tail = digits[-1] if has_tail else ''
+        body = digits[:-1] if has_tail else digits
+        ocr_province = body[-12:-9] if len(body) >= 12 else ''
+        provinces = set(CCCD_PROVINCE_CODES)
+        if len(ocr_province) == 3:
+            provinces.add(ocr_province)
+        for doc in _mrz_doc_number_candidates(body):
+            c1 = mrz_check_digit(doc)
+            # Levenshtein(D c1 P D, body) = min_j [chi phí(D c1 P, body[:j]) + chi phí(D, body[j:])]:
+            # phần trước P và phần D cuối tính một lần cho mỗi D, mỗi P chỉ tính thêm 3 hàng.
+            head = _levenshtein_rows(doc + c1, body, list(range(len(body) + 1)))
+            rev = _levenshtein_rows(doc[::-1], body[::-1], list(range(len(body) + 1)))
+            suffix = rev[::-1]  # suffix[j] = Levenshtein(D, body[j:])
+            if min(head) + min(suffix) > MRZ_MAX_REPAIR_EDITS:
+                continue
+            line2 = _parse_mrz_line2(lines, doc)
+            for prov in provinces:
+                id12 = prov + doc
+                mid = _levenshtein_rows(prov, body, head)
+                b = min(x + y for x, y in zip(mid, suffix))
+                if b > MRZ_MAX_REPAIR_EDITS:
+                    continue
+                c2 = mrz_check_digit(id12)
+                k = int(bool(tail) and tail != c2)
+                if line2 and line2['composite']:
+                    composite = (doc + c1 + id12 + '<<' + c2 + line2['dob'] + line2['dob_check']
+                                 + line2['doe'] + line2['doe_check'] + '<' * 11)
+                    k += mrz_check_digit(composite) != line2['composite']
+                score = b + k
+                if score > 0:
+                    # Không hợp lệ thì không thể là số thật: bỏ hẳn, không tính là đối thủ.
+                    if prov not in CCCD_PROVINCE_CODES:
+                        continue
+                    if line2 and (id12[4:6] != line2['dob'][0:2]
+                                  or (int(id12[3]) % 2 == 1) != (line2['sex'] == 'F')):
+                        continue
+                if k == 0:
+                    acceptable = (b == 0 or bool(tail)) and (b < 2 or bool(line2))
+                else:
+                    acceptable = b == 0 and k == 1 and bool(tail)
+                prev = cands.get(id12)
+                if prev is None or (score, not acceptable) < (prev[0], not prev[2]):
+                    cands[id12] = (score, b, acceptable)
+
+    if not cands:
+        return None, "MRZ line 1 failed check digits", 0
+    top = min(sc for sc, _, _ in cands.values())
+    found = {id12 for id12, (sc, _, _) in cands.items() if sc == top}
     expected_provinces = province_codes_from_place(birth_place)
-    for edits in range(MRZ_MAX_REPAIR_EDITS + 1):
-        found: Set[str] = set()
-        for digits, has_tail in line1_digits:
-            for cand in _mrz_line1_candidates(digits, 23 if has_tail else 22, edits):
-                if _check_mrz_line1_candidate(cand, has_tail, line2, dob_ok, edits):
-                    found.add(cand[10:22])
-        if expected_provinces:
-            matching = {id12 for id12 in found if id12[:3] in expected_provinces}
-            if edits >= 2 or len(matching) == 1:
-                found = matching
-        if len(found) > 1:
-            return None, "MRZ line 1 ambiguous", 0
-        if found:
-            return found.pop(), "", edits
-    return None, "MRZ line 1 failed check digits", 0
+    if expected_provinces:
+        matching = {id12 for id12 in found if id12[:3] in expected_provinces}
+        if top >= 2 or len(matching) == 1:
+            found = matching
+    if len(found) != 1:
+        return None, "MRZ line 1 ambiguous", 0
+    best = found.pop()
+    _, best_b, acceptable = cands[best]
+    if not acceptable:
+        return None, "MRZ line 1 failed check digits", 0
+    if best_b > 0 and any(b == 0 and sc <= top + 1 for id12, (sc, b, _) in cands.items() if id12 != best):
+        return None, "MRZ line 1 ambiguous", 0
+    return best, "", top
 
 def validate_front_id(text: Optional[str]) -> Tuple[Optional[str], str]:
     """Số CCCD đọc từ mặt trước phải đúng 12 chữ số (Luật Căn cước 2023, Điều 12)."""
