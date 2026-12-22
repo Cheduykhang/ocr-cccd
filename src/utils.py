@@ -139,7 +139,7 @@ def validate_and_crop_card(xywh: np.ndarray,
         expand: scale factor to radially push corner centers away from card center (>1 enlarges)
 
     Returns:
-        (cropped_image, w_ratio, h_ratio, card_type) or None if card type == 'other_card'
+        (cropped_image, card_type, confidence, M); M is the 3x3 matrix mapping `image` to cropped_image
 
     Raises:
         CardDetectionError, BadBoxError
@@ -288,7 +288,7 @@ def validate_and_crop_card(xywh: np.ndarray,
         w_ratio = width / img_w
         h_ratio = height / img_h
         logger.info(f"Cropped card type={card_type_name}, expand={expand}, w_ratio={w_ratio:.3f}, h_ratio={h_ratio:.3f}")
-        return cropped, card_type_name, card_type_det['conf']
+        return cropped, card_type_name, card_type_det['conf'], M
 
     except (BadBoxError, CardDetectionError):
         raise
@@ -420,6 +420,9 @@ def _extract_mrz_line1_digits(line: str) -> Optional[Tuple[str, bool]]:
         return None
     body = m.group(1).translate(MRZ_DIGIT_CONFUSABLES)
     tail = (m.group(2) or '').translate(MRZ_DIGIT_CONFUSABLES)
+    # Check digit chỉ có 1 số; OCR hay đọc thừa '0' ở cuối dòng ('<<5' thành '<<50').
+    if len(tail) > 1 and not tail[1:].strip('0'):
+        tail = tail[0]
     if len(body) < MRZ_LINE1_MIN_DIGITS:
         return None
     if not prefix and (len(body) < MRZ_LINE1_NO_PREFIX_MIN_DIGITS or m.end(1) >= len(line)
@@ -636,6 +639,9 @@ def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[
     birth_place (nơi đăng ký khai sinh in ở mặt sau thẻ CC, không bắt buộc) cho biết mã tỉnh:
       - nhiều số cùng điểm tốt nhất mà chỉ một số có mã tỉnh khớp thì chọn số đó;
       - bản điểm 2 phải có mã tỉnh khớp (khi nhận ra được tỉnh).
+
+    Đồng điểm mà c2 đọc ra '0': số '0' này thường là lỗi đọc ký tự cuối dòng, nên coi như không
+    đọc được c2 và chọn bản nguyên văn, trừ khi nơi đăng ký khai sinh cho thấy mã tỉnh khác.
     """
     lines = [_normalize_mrz_line(raw) for raw in mrz or []]
     line1_digits = [got for got in map(_extract_mrz_line1_digits, lines) if got]
@@ -644,6 +650,8 @@ def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[
 
     # số CCCD -> (điểm, b, nhận_được); giữ cả ứng viên không đủ điều kiện nhận để làm đối thủ.
     cands: Dict[str, Tuple[int, int, bool]] = {}
+    # Bản nguyên văn chỉ lệch đúng c2, mà c2 đọc ra '0' (lỗi OCR hay gặp ở ký tự cuối dòng).
+    zero_tail_ids: Set[str] = set()
     for digits, has_tail in line1_digits:
         tail = digits[-1] if has_tail else ''
         body = digits[:-1] if has_tail else digits
@@ -672,7 +680,12 @@ def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[
                 if line2 and line2['composite']:
                     composite = (doc + c1 + id12 + '<<' + c2 + line2['dob'] + line2['dob_check']
                                  + line2['doe'] + line2['doe_check'] + '<' * 11)
-                    k += mrz_check_digit(composite) != line2['composite']
+                    c3 = mrz_check_digit(composite)
+                    if c3 != line2['composite']:
+                        # c2 và c3 cùng là ký tự cuối dòng: nếu cả hai đều bị đọc thành '0' trên bản
+                        # nguyên văn thì là một lỗi có cùng nguyên nhân, chỉ tính một lần.
+                        same_cause = b == 0 and k == 1 and tail == '0' and line2['composite'] == '0'
+                        k += not same_cause
                 score = b + k
                 if score > 0:
                     # Không hợp lệ thì không thể là số thật: bỏ hẳn, không tính là đối thủ.
@@ -685,6 +698,8 @@ def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[
                     acceptable = (b == 0 or bool(tail)) and (b < 2 or bool(line2))
                 else:
                     acceptable = b == 0 and k == 1 and bool(tail)
+                if acceptable and b == 0 and k == 1 and tail == '0' != c2:
+                    zero_tail_ids.add(id12)
                 prev = cands.get(id12)
                 if prev is None or (score, not acceptable) < (prev[0], not prev[2]):
                     cands[id12] = (score, b, acceptable)
@@ -698,6 +713,10 @@ def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[
         matching = {id12 for id12 in found if id12[:3] in expected_provinces}
         if top >= 2 or len(matching) == 1:
             found = matching
+    if len(found) > 1:
+        verbatim = found & zero_tail_ids
+        if len(verbatim) == 1 and (not expected_provinces or min(verbatim)[:3] in expected_provinces):
+            found = verbatim
     if len(found) != 1:
         return None, "MRZ line 1 ambiguous", 0
     best = found.pop()

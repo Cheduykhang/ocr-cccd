@@ -19,7 +19,7 @@ from utils import (
     ensure_valid_id,
     CCCD_PROVINCE_CODES
 )
-from qr_decoder import QRDecoder, expand_box, parse_cc_qr_id
+from qr_decoder import QRDecoder, is_cc_qr, parse_cc_qr_id
 from src.logger import logger
 from exceptions import CardDetectionError, BadCaptureError, TextRegionDetectError, TextExtractError, BadBoxError
 
@@ -81,12 +81,15 @@ class IdCardOCRService:
             scores = results['scores']
             class_ids = results['class_ids']
             # Pass in the original image and boxes corresponding it to crop the card on the original image.
-            cropped_image, card_type_name, card_type_conf = validate_and_crop_card(boxes_xywh, scores, class_ids, image_np)
+            cropped_image, card_type_name, card_type_conf, card_matrix = validate_and_crop_card(boxes_xywh, scores, class_ids, image_np)
             # Clean up tensors and variables immediately
-            del image_np, boxes_xywh, scores, class_ids, boxes_xyxy
+            del boxes_xywh, scores, class_ids, boxes_xyxy
             return cropped_image, {
                 "class": card_type_name,
-                "confidence": float(card_type_conf)
+                "confidence": float(card_type_conf),
+                # Để cắt QR thẳng từ ảnh gốc (nét hơn cắt từ ảnh thẻ đã warp).
+                "image": image_np,
+                "card_matrix": card_matrix
             }
 
         except Exception as e:
@@ -136,17 +139,14 @@ class IdCardOCRService:
                     continue
                     
                 str_cls = self.CLASS_FIELD_NAME[required_type][classes[j]]
-                if str_cls == 'qr':
-                    # YOLO hay cắt sát làm mất mép QR: nới bbox trước khi cắt để giải mã.
-                    x_min, y_min, x_max, y_max = expand_box(
-                        x_min, y_min, x_max, y_max, cropped_image.shape[1], cropped_image.shape[0])
                 textregion_img = cropped_image[y_min:y_max, x_min:x_max]
                 
                 fieldname_textregion_score.append({
                     'field': str_cls,
                     'text_region': textregion_img, # np.array
                     'score': scores[j],
-                    'y_min': y_min
+                    'y_min': y_min,
+                    'box': (x_min, y_min, x_max, y_max)
                 })
             
             # Clean up tensors for this result
@@ -278,10 +278,19 @@ class IdCardOCRService:
             raise TextExtractError(f"Error extracting text: {str(e)}")
             # return {"error": f"Text extraction failed: {str(e)}"}
  
-    def _decode_qr_id(self, qr_crop: Optional[np.ndarray], card: np.ndarray) -> Optional[str]:
+    def _decode_qr_id(self, detection_info: Dict[str, Any], card: np.ndarray,
+                      box: Optional[Tuple[int, int, int, int]]) -> Optional[str]:
         """Số CCCD từ QR mặt sau thẻ CC, hoặc None nếu không giải mã được. Không ném lỗi."""
         text = self.qr_decoder.decode(
-            qr_crop, card, accept=lambda t: parse_cc_qr_id(t, CCCD_PROVINCE_CODES) is not None)
+            detection_info["image"], card, detection_info["card_matrix"], box,
+            accept=lambda t: parse_cc_qr_id(t, CCCD_PROVINCE_CODES) is not None)
+        return parse_cc_qr_id(text, CCCD_PROVINCE_CODES)
+
+    def _quick_cc_qr_id(self, detection_info: Dict[str, Any], card: np.ndarray) -> Optional[str]:
+        """Số CCCD nếu thẻ bị nhận là cccd_back thực ra có QR của thẻ CC, ngược lại None. Không ném lỗi."""
+        text = self.qr_decoder.decode_quick(
+            detection_info["image"], card.shape, detection_info["card_matrix"],
+            accept=lambda t: is_cc_qr(t, CCCD_PROVINCE_CODES))
         return parse_cc_qr_id(text, CCCD_PROVINCE_CODES)
 
     def process_id_card(self, image: Image.Image) -> Dict[str, Any]:
@@ -307,6 +316,16 @@ class IdCardOCRService:
 
         detected_class = detection_info["class"]
         card_type, card_side = detected_class.split('_')
+
+        # Mặt sau thẻ CCCD gắn chip không có QR: đọc được QR thẻ CC nghĩa là model nhận nhầm loại thẻ.
+        # Quét trước khi detect trường để chỉ detect một lần, bằng đúng model.
+        qr_id = None
+        if self.qr_decoder is not None and detected_class == 'cccd_back':
+            qr_id = self._quick_cc_qr_id(detection_info, cropped_image)
+            if qr_id:
+                card_type = 'cc'
+                logger.info('Card type corrected cccd_back -> cc_back by QR')
+
         # Detect text regions
         start_time = time.time()
         regions = self._detect_textregion(
@@ -317,10 +336,10 @@ class IdCardOCRService:
 
         # Mặt sau thẻ CC: giải mã QR song song với OCR (chạy trên executor, không chặn bước OCR).
         qr_future = None
-        if self.qr_decoder is not None and card_type == 'cc' and card_side == 'back':
-            qr_crop = next((r['text_region'] for r in regions if r['field'] == 'qr'), None)
+        if self.qr_decoder is not None and qr_id is None and card_type == 'cc' and card_side == 'back':
+            qr_box = next((r['box'] for r in regions if r['field'] == 'qr'), None)
             qr_future = self.executor.submit(
-                copy_context().run, self._decode_qr_id, qr_crop, cropped_image)
+                copy_context().run, self._decode_qr_id, detection_info, cropped_image, qr_box)
 
         # Extract text from regions (uses parallel processing internally)
         start_time = time.time()
@@ -336,7 +355,6 @@ class IdCardOCRService:
 
         # id được BE lưu vào DB: không có id hợp lệ thì báo lỗi để người dùng chụp lại,
         # không trả về id rỗng hoặc id nghi ngờ.
-        qr_id = None
         if qr_future is not None:
             start_time = time.time()
             qr_id = qr_future.result()
