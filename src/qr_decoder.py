@@ -16,7 +16,7 @@ import os
 import re
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -34,10 +34,13 @@ QR_DECODE_BUDGET_S = 0.12
 QR_CROP_MARGIN = 0.1
 # Viền trắng (quiet zone) thêm vào quanh crop, theo tỉ lệ cạnh lớn của crop.
 QR_QUIET_ZONE = 0.15
-# Crop nhỏ hơn ngưỡng này (px, cạnh ngắn) thì phóng to 2 lần trước khi đọc bằng zxing.
-QR_UPSCALE_BELOW = 400
-# Ảnh thẻ nhỏ hơn ngưỡng này (px, cạnh ngắn) thì thử thêm zxing trên ảnh phóng 2 lần.
-QR_CARD_UPSCALE_BELOW = 1000
+# Vùng chứa QR trên ảnh thẻ CC mặt sau đã warp (x1, y1, x2, y2 theo tỉ lệ thẻ), có dư lề. QR in ở vị
+# trí cố định góc trên bên phải; dùng khi YOLO không thấy QR hoặc cắt hụt.
+QR_CARD_REGION = (0.66, 0.0, 1.0, 0.46)
+# Vùng cố định rộng hơn khung YOLO nên cắt ra ảnh to hơn chừng này lần để module QR vẫn cùng cỡ.
+QR_REGION_SCALE = 1.35
+# Số trường (ngăn bởi '|') của QR thẻ CC; QR mặt trước thẻ CCCD gắn chip có ít trường hơn.
+CC_QR_FIELDS = 11
 
 _QR_ID_RE = re.compile(r'\d{12}')
 _WECHAT_FILES = ('detect.prototxt', 'detect.caffemodel', 'sr.prototxt', 'sr.caffemodel')
@@ -60,6 +63,26 @@ def parse_cc_qr_id(text: Optional[str], province_codes) -> Optional[str]:
     return qr_id
 
 
+def is_cc_qr(text: Optional[str], province_codes) -> bool:
+    """Chuỗi QR chắc chắn của thẻ CC mẫu mới: số CCCD hợp lệ và đủ số trường."""
+    return parse_cc_qr_id(text, province_codes) is not None and text.count('|') == CC_QR_FIELDS - 1
+
+
+def warp_qr(image: np.ndarray, card_matrix: np.ndarray, box: Sequence[float], size: int) -> np.ndarray:
+    """
+    Cắt vùng `box` (toạ độ trên ảnh thẻ đã warp) thẳng từ ảnh gốc thành ảnh xám vuông size x size.
+    Chỉ nội suy một lần nên QR nét hơn cắt từ ảnh thẻ (đã warp) rồi phóng to, và QR bị kéo giãn
+    theo ảnh đầu vào cũng được đưa về hình vuông.
+    card_matrix: ma trận 3x3 đưa ảnh gốc về ảnh thẻ.
+    """
+    x1, y1, x2, y2 = box
+    to_square = np.array([[size / (x2 - x1), 0, -x1 * size / (x2 - x1)],
+                          [0, size / (y2 - y1), -y1 * size / (y2 - y1)],
+                          [0, 0, 1]], dtype=np.float64)
+    return _to_gray(cv2.warpPerspective(image, to_square @ card_matrix, (size, size), flags=cv2.INTER_CUBIC,
+                                        borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255)))
+
+
 def _to_gray(img: np.ndarray) -> np.ndarray:
     return img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
 
@@ -69,24 +92,27 @@ def _pad(gray: np.ndarray) -> np.ndarray:
     return cv2.copyMakeBorder(gray, p, p, p, p, cv2.BORDER_CONSTANT, value=255)
 
 
-def _up2(gray: np.ndarray) -> np.ndarray:
-    return cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-
-
 def _sharpen(gray: np.ndarray) -> np.ndarray:
     return cv2.addWeighted(gray, 1.5, cv2.GaussianBlur(gray, (0, 0), 2), -0.5, 0)
 
 
-def _clahe(gray: np.ndarray) -> np.ndarray:
-    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+def _binarize(gray: np.ndarray, bias: int = 0) -> np.ndarray:
+    """Ngưỡng cục bộ (chịu bóng, lóa). bias > 0 làm mảnh nét đen, cho ảnh tương phản gắt bị dính module."""
+    h, w = gray.shape[:2]
+    # Nền là trung bình Gauss vùng rộng: tính trên ảnh thu nhỏ 4 lần cho nhanh, kết quả gần như không đổi.
+    small = cv2.resize(gray, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA)
+    local = cv2.resize(cv2.GaussianBlur(small, (0, 0), max(1.0, h / 200)), (w, h), interpolation=cv2.INTER_LINEAR)
+    smooth = cv2.GaussianBlur(gray, (0, 0), 1.2)
+    return cv2.compare(smooth, cv2.subtract(local, bias), cv2.CMP_GT)
 
 
 class QRDecoder:
     """
-    Thứ tự bước (đo trên 67 ảnh mặt sau thật: zxing ~1-2ms/lần, WeChat ~20-40ms/lần):
-      1-3. zxing trên crop: gốc, phóng 2x (crop nhỏ), phóng 2x + làm nét.
-      4-6. WeChat (CNN detect + super-resolution) trên crop: gốc, làm nét, phóng 2x + CLAHE (lóa, tương phản thấp).
-      7-9. Trên cả ảnh thẻ (YOLO không thấy QR hoặc cắt hụt): zxing, zxing phóng 2x (thẻ nhỏ), WeChat.
+    Thứ tự bước (chọn bằng đo trên 67 ảnh mặt sau thật; zxing ~1-5ms/lần, WeChat ~15-20ms/lần):
+      1. zxing trên QR cắt thẳng từ ảnh gốc, 3 kiểu tiền xử lý.
+      2. WeChat (CNN detect + super-resolution) trên QR làm nét, 2 cỡ.
+      3. Có khung YOLO mà vẫn chưa đọc được (có thể cắt hụt): vùng QR cố định trên thẻ.
+      4. WeChat trên cả ảnh thẻ (thẻ cắt lệch, QR nằm ngoài vùng cố định).
     """
 
     def __init__(self, model_dir: Optional[str] = None, budget_s: float = QR_DECODE_BUDGET_S):
@@ -119,38 +145,59 @@ class QRDecoder:
     def _read_zxing(gray: np.ndarray) -> List[str]:
         return [r.text for r in zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode)]
 
-    def _steps(self, crop: Optional[np.ndarray], card: Optional[np.ndarray]):
-        """Sinh (tên bước, hàm không tham số) theo thứ tự rẻ -> đắt; ảnh chỉ tiền xử lý khi bước được chạy."""
-        if crop is not None and crop.size:
-            gray = _pad(_to_gray(crop))
-            small = min(gray.shape[:2]) < QR_UPSCALE_BELOW
-            if zxingcpp is not None:
-                yield 'zxing', lambda: self._read_zxing(gray)
-                if small:
-                    yield 'zxing_up2', lambda: self._read_zxing(_up2(gray))
-                    yield 'zxing_up2_sharpen', lambda: self._read_zxing(_sharpen(_up2(gray)))
-            yield 'wechat', lambda: self._read_wechat(gray)
-            yield 'wechat_sharpen', lambda: self._read_wechat(_sharpen(gray))
-            yield 'wechat_up2_clahe' if small else 'wechat_clahe', \
-                lambda: self._read_wechat(_clahe(_up2(gray) if small else gray))
-        if card is not None and card.size:
-            card_gray = _to_gray(card)
-            if zxingcpp is not None:
-                yield 'zxing_card', lambda: self._read_zxing(card_gray)
-                if min(card_gray.shape[:2]) < QR_CARD_UPSCALE_BELOW:
-                    yield 'zxing_card_up2', lambda: self._read_zxing(_up2(card_gray))
-            yield 'wechat_card', lambda: self._read_wechat(card_gray)
+    def _zxing_steps(self, crop: Callable[[int], np.ndarray], suffix: str = ''):
+        if zxingcpp is None:
+            return
+        yield 'zxing' + suffix, lambda: self._read_zxing(_pad(crop(500)))
+        yield 'zxing_binarize' + suffix, lambda: self._read_zxing(_pad(_binarize(crop(400))))
+        yield 'zxing_binarize_thin' + suffix, lambda: self._read_zxing(_pad(_binarize(crop(600), 10)))
 
-    def decode(self, crop: Optional[np.ndarray], card: Optional[np.ndarray] = None,
-               accept: Callable[[str], bool] = bool) -> Optional[str]:
+    def _steps(self, image: np.ndarray, card: np.ndarray, card_matrix: np.ndarray, box: Optional[Sequence[int]]):
+        """Sinh (tên bước, hàm không tham số) theo thứ tự rẻ -> đắt; ảnh chỉ được cắt khi bước được chạy."""
+        region = self._region_crop(image, card.shape, card_matrix)
+        crop, suffix = region, '_region'
+        if box is not None:
+            x1, y1, x2, y2 = expand_box(*map(int, box), card.shape[1], card.shape[0])
+            if x2 > x1 and y2 > y1:
+                crop, suffix = (lambda size: warp_qr(image, card_matrix, (x1, y1, x2, y2), size)), ''
+        yield from self._zxing_steps(crop, suffix)
+        yield 'wechat_sharpen' + suffix, lambda: self._read_wechat(_sharpen(crop(600)))
+        yield 'wechat_sharpen_large' + suffix, lambda: self._read_wechat(_sharpen(crop(800)))
+        if crop is not region:
+            yield from self._zxing_steps(region, '_region')
+            yield 'wechat_sharpen_region', lambda: self._read_wechat(_sharpen(region(600)))
+        yield 'wechat_card', lambda: self._read_wechat(_to_gray(card))
+
+    @staticmethod
+    def _region_crop(image: np.ndarray, card_shape: Tuple[int, ...], card_matrix: np.ndarray):
+        h, w = card_shape[:2]
+        x1, y1, x2, y2 = QR_CARD_REGION
+        box = (x1 * w, y1 * h, x2 * w, y2 * h)
+        return lambda size: warp_qr(image, card_matrix, box, int(size * QR_REGION_SCALE))
+
+    def decode(self, image: np.ndarray, card: np.ndarray, card_matrix: np.ndarray,
+               box: Optional[Sequence[int]] = None, accept: Callable[[str], bool] = bool) -> Optional[str]:
         """
         Trả chuỗi QR đầu tiên được `accept` nhận, hoặc None. Không bao giờ ném lỗi.
-        crop: vùng QR YOLO cắt ra (đã nới mép); card: ảnh cả thẻ đã warp, dùng khi đọc crop thất bại.
+        image: ảnh gốc; card: ảnh thẻ đã warp; card_matrix: ma trận image -> card;
+        box: khung QR YOLO thấy trên card (x1, y1, x2, y2), None nếu không thấy.
         """
+        return self._run(lambda: self._steps(image, card, card_matrix, box), accept, "QR not decoded")
+
+    def decode_quick(self, image: np.ndarray, card_shape: Tuple[int, ...], card_matrix: np.ndarray,
+                     accept: Callable[[str], bool] = bool) -> Optional[str]:
+        """
+        Như decode nhưng chỉ chạy các bước rẻ (zxing) trên vùng QR cố định, dành cho thẻ mà
+        thường không có QR.
+        """
+        return self._run(lambda: self._zxing_steps(self._region_crop(image, card_shape, card_matrix), '_region'),
+                         accept, "QR quick scan found nothing")
+
+    def _run(self, steps: Callable, accept: Callable[[str], bool], not_found: str) -> Optional[str]:
         start = time.perf_counter()
         tried = 0
         try:
-            for name, read in self._steps(crop, card):
+            for name, read in steps():
                 if tried and time.perf_counter() - start > self.budget_s:
                     break
                 tried += 1
@@ -162,5 +209,5 @@ class QRDecoder:
         except Exception as e:
             logger.warning(f"QR decoding error: {e}")
             return None
-        logger.info(f"QR not decoded ({tried} tries, {time.perf_counter() - start:.3f}s)")
+        logger.info(f"{not_found} ({tried} tries, {time.perf_counter() - start:.3f}s)")
         return None
