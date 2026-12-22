@@ -62,7 +62,7 @@ model_paths:
 - Model yolov11n to 4 corner and card detection, format onnx.
 - 2 model yolov11n to text regions detection lần lượt cho thẻ căn cước và căn cước công dân, format onnx.
 - model VietOCR to text recognition, gồm 3 file ONNX (CNN, encoder, decoder).
-- Model WeChatQRCode (OpenCV, ~1MB) để giải mã QR mặt sau thẻ CC, gồm 4 file `detect.prototxt`, `detect.caffemodel`, `sr.prototxt`, `sr.caffemodel`
+- Model WeChatQRCode (OpenCV, ~1MB) để giải mã QR mặt sau thẻ CC và mặt trước thẻ CCCD gắn chip, gồm 4 file `detect.prototxt`, `detect.caffemodel`, `sr.prototxt`, `sr.caffemodel`
 
 **Cấu hình nâng cao** trong file `src/configs.py`:
 - Threshold cho IoU và Confidence
