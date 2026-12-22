@@ -1,5 +1,7 @@
 """
-Giải mã QR mặt sau thẻ căn cước (CC, mẫu từ 01/07/2024) để lấy số CCCD.
+Giải mã QR trên thẻ:
+- Mặt sau thẻ căn cước (CC, mẫu từ 01/07/2024): lấy số CCCD, nơi cư trú và ngày cấp.
+- Mặt trước thẻ CCCD gắn chip: lấy số CCCD, họ tên và nơi thường trú.
 
 Chạy hoàn toàn offline: giải mã ảnh tại chỗ, không gọi mạng. Model WeChatQRCode (4 file ~1MB)
 nằm trong thư mục model đã mount.
@@ -11,12 +13,15 @@ xếp từ rẻ đến đắt và dừng khi hết ngân sách thời gian.
 Nội dung QR thẻ CC (đã kiểm tra trên ảnh thật), 11 trường ngăn bởi '|':
     số CCCD (12) | số CMND cũ (9 hoặc rỗng) | họ tên | ngày sinh ddmmyyyy | giới tính | nơi cư trú |
     ngày cấp ddmmyyyy | 4 trường rỗng
+Nội dung QR mặt trước thẻ CCCD gắn chip (đã kiểm tra trên ảnh thật), 7 trường đầu y như trên, không có
+trường rỗng ở cuối. Họ tên trong QR viết hoa chữ cái đầu, còn trên thẻ in hoa toàn bộ.
 """
+import datetime
 import os
 import re
 import threading
 import time
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -34,13 +39,14 @@ QR_DECODE_BUDGET_S = 0.12
 QR_CROP_MARGIN = 0.1
 # Viền trắng (quiet zone) thêm vào quanh crop, theo tỉ lệ cạnh lớn của crop.
 QR_QUIET_ZONE = 0.15
-# Vùng chứa QR trên ảnh thẻ CC mặt sau đã warp (x1, y1, x2, y2 theo tỉ lệ thẻ), có dư lề. QR in ở vị
+# Vùng chứa QR trên ảnh thẻ đã warp, chung cho CC mặt sau và CCCD gắn chip mặt trước (x1, y1, x2, y2 theo tỉ lệ thẻ), có dư lề. QR in ở vị
 # trí cố định góc trên bên phải; dùng khi YOLO không thấy QR hoặc cắt hụt.
 QR_CARD_REGION = (0.66, 0.0, 1.0, 0.46)
 # Vùng cố định rộng hơn khung YOLO nên cắt ra ảnh to hơn chừng này lần để module QR vẫn cùng cỡ.
 QR_REGION_SCALE = 1.35
 # Số trường (ngăn bởi '|') của QR thẻ CC; QR mặt trước thẻ CCCD gắn chip có ít trường hơn.
 CC_QR_FIELDS = 11
+CCCD_QR_FIELDS = 7
 
 _QR_ID_RE = re.compile(r'\d{12}')
 _WECHAT_FILES = ('detect.prototxt', 'detect.caffemodel', 'sr.prototxt', 'sr.caffemodel')
@@ -66,6 +72,57 @@ def parse_cc_qr_id(text: Optional[str], province_codes) -> Optional[str]:
 def is_cc_qr(text: Optional[str], province_codes) -> bool:
     """Chuỗi QR chắc chắn của thẻ CC mẫu mới: số CCCD hợp lệ và đủ số trường."""
     return parse_cc_qr_id(text, province_codes) is not None and text.count('|') == CC_QR_FIELDS - 1
+
+
+def is_cccd_qr(text: Optional[str], province_codes) -> bool:
+    """Chuỗi QR mặt trước thẻ CCCD gắn chip: số CCCD hợp lệ và đủ số trường."""
+    return parse_cc_qr_id(text, province_codes) is not None and text.count('|') == CCCD_QR_FIELDS - 1
+
+
+def _clean_qr_text(raw: str) -> str:
+    """Chuẩn hoá khoảng trắng; trả '' nếu có ký tự thay thế / điều khiển (giải mã sai bảng mã)."""
+    value = ' '.join(raw.split())
+    return value if value.isprintable() and '\ufffd' not in value else ''
+
+
+def parse_cccd_qr_details(text: Optional[str], province_codes) -> Dict[str, str]:
+    """
+    Số CCCD ('id'), họ tên ('name', in hoa như trên thẻ) và nơi thường trú ('address') từ chuỗi QR
+    mặt trước thẻ CCCD gắn chip. Trường rỗng hoặc không hợp lệ thì không có trong kết quả, để bên
+    gọi giữ giá trị OCR.
+    """
+    if not is_cccd_qr(text, province_codes):
+        return {}
+    fields = text.split('|')
+    details = {
+        'id': parse_cc_qr_id(text, province_codes),
+        'name': _clean_qr_text(fields[2]).upper(),
+        'address': _clean_qr_text(fields[5]),
+    }
+    return {key: value for key, value in details.items() if value}
+
+
+def parse_cc_qr_details(text: Optional[str], province_codes) -> Dict[str, str]:
+    """
+    Nơi cư trú ('address') và ngày cấp ('issue_date', dd/mm/yyyy như in trên thẻ) từ chuỗi QR thẻ CC.
+    Trường nào rỗng hoặc không hợp lệ thì không có trong kết quả, để bên gọi giữ giá trị OCR.
+    """
+    if not is_cc_qr(text, province_codes):
+        return {}
+    fields = text.split('|')
+    details = {}
+    address = _clean_qr_text(fields[5])
+    if address:
+        details['address'] = address
+    raw_date = fields[6].strip()
+    if re.fullmatch(r'[0-9]{8}', raw_date):
+        try:
+            issue_date = datetime.date(int(raw_date[4:]), int(raw_date[2:4]), int(raw_date[:2]))
+        except ValueError:
+            issue_date = None
+        if issue_date and issue_date <= datetime.date.today():
+            details['issue_date'] = f'{raw_date[:2]}/{raw_date[2:4]}/{raw_date[4:]}'
+    return details
 
 
 def warp_qr(image: np.ndarray, card_matrix: np.ndarray, box: Sequence[float], size: int) -> np.ndarray:
