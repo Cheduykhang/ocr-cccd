@@ -339,12 +339,16 @@ MRZ_ISSUING_STATE = 'VNM'
 MRZ_MAX_REPAIR_EDITS = 2
 # id_prob theo số ký tự phải sửa mới qua kiểm tra (vẫn đủ check digit, nhưng kém chắc hơn bản
 # đọc đúng nguyên văn), để BE phân biệt.
-MRZ_ID_PROB_BY_EDITS = {0: 1.0, 1: 0.9, 2: 0.8}
+# Phương án cuối (_mrz_line1_verbatim_fallback): lấy nguyên văn dòng 1 dù check digit c2/c3 không
+# khớp, nên mã tỉnh chưa được kiểm tra -> id_prob thấp nhất để BE biết mà đối chiếu thêm.
+MRZ_UNCHECKED_EDITS = 3
+MRZ_ID_PROB_BY_EDITS = {0: 1.0, 1: 0.9, 2: 0.8, MRZ_UNCHECKED_EDITS: 0.7}
 # Chữ OCR hay đọc nhầm với số; chỉ áp dụng trong khối số của dòng 1.
 MRZ_DIGIT_CONFUSABLES = str.maketrans({
     'O': '0', 'Q': '0', 'D': '0', 'U': '0', 'I': '1', 'L': '1',
     'Z': '2', 'S': '5', 'G': '6', 'T': '7', 'B': '8',
 })
+MRZ_DIGIT_CONFUSABLE_LETTERS = frozenset('OQDUILZSGTB')
 # Mã tỉnh (3 số đầu số CCCD) = tỉnh nơi đăng ký khai sinh, Thông tư 59/2021/TT-BCA.
 CCCD_PROVINCES = {
     '001': 'Hà Nội', '002': 'Hà Giang', '004': 'Cao Bằng', '006': 'Bắc Kạn', '008': 'Tuyên Quang',
@@ -611,7 +615,54 @@ def _mrz_doc_number_candidates(body: str) -> Set[str]:
     return out
 
 
+def _mrz_line1_verbatim_fallback(lines: List[str], birth_place: Optional[str]) -> Optional[str]:
+    """
+    Phương án cuối khi validate chặt thất bại (ambiguous / sai check digit): lấy nguyên văn số
+    CCCD ở dòng 1 nếu dòng đọc đủ cấu trúc, chỉ bỏ qua c2 (và c3 ở dòng 2).
+    OCR hay đọc sai ký tự cuối dòng ('<<2' thành '<<4'), mà đó chính là các check digit phủ mã tỉnh.
+
+    Điều kiện (để không lấy bừa một dòng đọc hỏng):
+      - dòng 1 đúng 30 ký tự 'IDVNM' + D(9) + c1 + P(3) + D(9) + '<<' + c2 (bỏ số 0 thừa cuối dòng);
+      - 2 bản số giấy tờ D trùng nhau và c1 khớp D;
+      - mã tỉnh P hợp lệ, và khớp nơi đăng ký khai sinh nếu nhận ra được tỉnh;
+      - dòng 2 đọc được (check ngày sinh / hết hạn khớp) thì năm sinh và giới tính phải khớp số CCCD.
+    Mã tỉnh không được check digit nào xác nhận nên trả id_prob thấp (MRZ_UNCHECKED_EDITS).
+    """
+    expected_provinces = province_codes_from_place(birth_place)
+    found: Set[str] = set()
+    for line in lines:
+        m = MRZ_LINE1_STRICT_RE.match(_strip_mrz_tail_zeros(line))
+        if not m:
+            continue
+        doc, c1, prov, doc2, _ = m.groups()
+        if doc != doc2 or mrz_check_digit(doc) != c1 or prov not in CCCD_PROVINCE_CODES:
+            continue
+        if expected_provinces and prov not in expected_provinces:
+            continue
+        id12 = prov + doc
+        line2 = _parse_mrz_line2(lines, doc)
+        if line2 and (id12[4:6] != line2['dob'][0:2] or (int(id12[3]) % 2 == 1) != (line2['sex'] == 'F')):
+            continue
+        found.add(id12)
+    return found.pop() if len(found) == 1 else None
+
+
 def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[Optional[str], str, int]:
+    """
+    Như _validate_mrz_id_checked; khi thất bại vì check digit (ambiguous / failed check digits)
+    thì thử phương án cuối _mrz_line1_verbatim_fallback, trả điểm_lệch MRZ_UNCHECKED_EDITS.
+    """
+    mrz_id, reason, edits = _validate_mrz_id_checked(mrz, birth_place)
+    if mrz_id is not None or reason == "MRZ line 1 not detected":
+        return mrz_id, reason, edits
+    lines = [_normalize_mrz_line(raw) for raw in mrz or []]
+    fallback = _mrz_line1_verbatim_fallback(lines, birth_place)
+    if fallback is None:
+        return None, reason, 0
+    return fallback, "", MRZ_UNCHECKED_EDITS
+
+
+def _validate_mrz_id_checked(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[Optional[str], str, int]:
     """
     Lấy số CCCD 12 số từ MRZ và kiểm tra trước khi dùng.
     Trả về (id, "", điểm_lệch) nếu hợp lệ, hoặc (None, lý do, 0) nếu không. điểm_lệch (0-2)
@@ -735,12 +786,33 @@ MRZ_LINE1_LOOKALIKE_RE = re.compile(r'^[I1L][D0O][A-Z<]{0,4}?[0-9OQDUILZSGTB]')
 MRZ_HALF_MIN_OVERLAP = 3
 
 
+def _strip_mrz_tail_zeros(line: str) -> str:
+    """OCR hay đọc thừa '0' sau check digit cuối dòng ('<<5' thành '<<50'): bỏ các số 0 thừa."""
+    return re.sub(r'(<\d)0+$', r'\1', line)
+
+
+def _mrz_line1_body_starts(line: str, prefix_end: int) -> List[int]:
+    """
+    Các vị trí có thể là đầu khối số sau tiền tố 'IDVNM'.
+    MRZ_LINE1_PREFIX_RE nuốt luôn chữ nhầm số ngay sau tiền tố ('IDVNMO70...' -> tiền tố
+    'IDVNMO'), làm mất số 0 đầu số giấy tờ (nam sinh trước 2000). Nên thử lùi lại qua các chữ
+    nhầm số ở cuối tiền tố; ứng viên sai sẽ bị loại ở bước kiểm tra check digit.
+    """
+    starts = [prefix_end]
+    i = prefix_end
+    while i > 2 and line[i - 1] in MRZ_DIGIT_CONFUSABLE_LETTERS:
+        i -= 1
+        starts.append(i)
+    return starts
+
+
 def is_valid_mrz_line1(line: Optional[str]) -> bool:
     """
     Dòng 1 đọc đủ và tự nhất quán: đúng 30 ký tự, 2 bản số giấy tờ trùng nhau, c1 và c2 khớp,
     mã tỉnh hợp lệ. Không dùng dòng 2, nên chỉ là điều kiện cần cho validate_mrz_id.
+    Bỏ qua số 0 thừa sau check digit cuối dòng.
     """
-    m = MRZ_LINE1_STRICT_RE.match(_normalize_mrz_line(line))
+    m = MRZ_LINE1_STRICT_RE.match(_strip_mrz_tail_zeros(_normalize_mrz_line(line)))
     if not m:
         return False
     doc, c1, prov, doc2, c2 = m.groups()
@@ -762,26 +834,28 @@ def merge_mrz_line1_halves(left: Optional[str], right: Optional[str]) -> Optiona
     dòng: 'IDVNM192005199 4 056 192005199<<5' bị đọc thành 'IDVNM192005199005199<<5'. Mỗi nửa
     chỉ chứa D một lần nên ít bị nhảy hơn.
 
-    Thử mọi độ chồng lấn (>= MRZ_HALF_MIN_OVERLAP), có bỏ 1 ký tự bị cắt dở ở mép mỗi nửa; chỉ
-    giữ bản ghép qua is_valid_mrz_line1. Trả về bản ghép nếu chỉ có đúng một bản, ngược lại None.
+    Thử mọi độ chồng lấn (>= MRZ_HALF_MIN_OVERLAP), có bỏ 1 ký tự bị cắt dở ở mép mỗi nửa, và
+    mọi vị trí đầu khối số (_mrz_line1_body_starts); số 0 thừa cuối nửa phải được bỏ. Chỉ giữ
+    bản ghép qua is_valid_mrz_line1. Trả về bản ghép nếu chỉ có đúng một bản, ngược lại None.
     """
     left, right = _normalize_mrz_line(left), _normalize_mrz_line(right)
     prefix = MRZ_LINE1_PREFIX_RE.match(left)
     if not prefix or not right:
         return None
     # Sau tiền tố chỉ có số và '<': sửa các chữ hay bị đọc nhầm thành số.
-    left_body = left[prefix.end():].translate(MRZ_DIGIT_CONFUSABLES)
-    right = right.translate(MRZ_DIGIT_CONFUSABLES)
+    right = _strip_mrz_tail_zeros(right.translate(MRZ_DIGIT_CONFUSABLES))
     found: Set[str] = set()
-    for drop_left in (0, 1):
-        a = left_body[:len(left_body) - drop_left]
-        for drop_right in (0, 1):
-            b = right[drop_right:]
-            for k in range(MRZ_HALF_MIN_OVERLAP, min(len(a), len(b)) + 1):
-                if a[-k:] == b[:k]:
-                    merged = 'IDVNM' + a + b[k:]
-                    if is_valid_mrz_line1(merged):
-                        found.add(merged)
+    for start in _mrz_line1_body_starts(left, prefix.end()):
+        left_body = left[start:].translate(MRZ_DIGIT_CONFUSABLES)
+        for drop_left in (0, 1):
+            a = left_body[:len(left_body) - drop_left]
+            for drop_right in (0, 1):
+                b = right[drop_right:]
+                for k in range(MRZ_HALF_MIN_OVERLAP, min(len(a), len(b)) + 1):
+                    if a[-k:] == b[:k]:
+                        merged = 'IDVNM' + a + b[k:]
+                        if is_valid_mrz_line1(merged):
+                            found.add(merged)
     return found.pop() if len(found) == 1 else None
 
 def validate_front_id(text: Optional[str]) -> Tuple[Optional[str], str]:
@@ -822,8 +896,11 @@ def ensure_valid_id(data: Dict[str, Any], require_side: str, qr_id: Optional[str
         return
     if valid_id is None:
         raise IdNotFoundError(f"back side: {reason}, please recapture the card")
-    if edits:
-        logger.info(f"back side: MRZ id recovered from a {edits}-character OCR error")  # không ghi số CCCD vào log
+    # không ghi số CCCD vào log
+    if edits == MRZ_UNCHECKED_EDITS:
+        logger.warning("back side: MRZ id taken verbatim, check digits c2/c3 did not match (last resort)")
+    elif edits:
+        logger.info(f"back side: MRZ id recovered from a {edits}-character OCR error")
     data['id'] = valid_id
     data['id_prob'] = MRZ_ID_PROB_BY_EDITS[edits]
 
