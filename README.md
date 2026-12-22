@@ -144,7 +144,7 @@ Log ứng dụng được xuất ra console (stderr) và ghi UTF-8 vào `logs/oc
 
 Mỗi dòng có thời gian đến microsecond, mức log, tên file Python (không có `.py`), số dòng và ID request. `request_id` trong JSON được truyền xuyên suốt router, xử lý ảnh và các thread OCR. Nếu không gửi ID hoặc gửi chuỗi rỗng, server tự tạo UUID để tra log. Log khởi động/tắt ứng dụng có ID rỗng. Có thể ghi log thủ công với `logger.info("message", extra={"id": "req-123"})`.
 
-Mỗi JSON response được ghi thêm một dòng ở mức INFO vào cả console và file log. Phần sau `Message:` là nguyên văn JSON body đã serialize gửi cho client (giữ nguyên các trường, giá trị, Unicode và kiểu dữ liệu), không phải chuỗi biểu diễn dict Python. Áp dụng cho response thành công, lỗi OCR, lỗi validation HTTP 422, HTTP 404 và các endpoint health. Response OCR dùng cùng ID với log xử lý; response bị validation từ chối trước khi vào router có ID rỗng.
+Mỗi JSON response được ghi thêm một dòng ở mức INFO vào cả console và file log. Phần sau `Message:` là nguyên văn JSON body đã serialize gửi cho client (giữ nguyên các trường, giá trị, Unicode và kiểu dữ liệu), không phải chuỗi biểu diễn dict Python. Áp dụng cho response thành công, lỗi OCR, lỗi validation HTTP 422, và HTTP 404. Riêng `/health/live` và `/health/ready`: probe thành công không được log (cả log ứng dụng lẫn access log Uvicorn) để tránh nhiễu; probe lỗi (ví dụ HTTP 503) được log ở mức WARNING. Response OCR dùng cùng ID với log xử lý; response bị validation từ chối trước khi vào router có ID rỗng.
 
 ```text
 2026-10-23 10:30:00.123456 [INFO] [response_logging:28] [idRequest: req-123] - Message: {"data":[],"errorCode":"400","errorMessage":"Input image error: Incorrect padding"}
