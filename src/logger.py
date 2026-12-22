@@ -11,6 +11,23 @@ from pathlib import Path
 
 request_id_context = ContextVar("ocr_request_id", default="")
 
+HEALTH_PATHS = frozenset({"/health/live", "/health/ready"})
+
+
+def is_health_path(path):
+    return path.split("?", 1)[0].rstrip("/") in HEALTH_PATHS
+
+
+class HealthAccessFilter(logging.Filter):
+    """Drop successful health probes from Uvicorn's access log; keep failures."""
+
+    def filter(self, record):
+        # Uvicorn args: (client_addr, method, full_path, http_version, status_code)
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:
+            return True
+        return not (is_health_path(str(args[2])) and int(args[4]) < 400)
+
 
 class MicrosecondFormatter(logging.Formatter):
     def __init__(self):
@@ -83,3 +100,4 @@ def create_logger(logfile="ocr.log"):
 
 
 logger = create_logger()
+logging.getLogger("uvicorn.access").addFilter(HealthAccessFilter())
