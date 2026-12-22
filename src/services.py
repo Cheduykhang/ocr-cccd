@@ -144,13 +144,17 @@ class IdCardOCRService:
                 str_cls = self.CLASS_FIELD_NAME[required_type][classes[j]]
                 textregion_img = cropped_image[y_min:y_max, x_min:x_max]
                 
-                fieldname_textregion_score.append({
+                region = {
                     'field': str_cls,
                     'text_region': textregion_img, # np.array
                     'score': scores[j],
                     'y_min': y_min,
                     'box': (x_min, y_min, x_max, y_max)
-                })
+                }
+                if str_cls == 'mrz':
+                    # Bản nới rộng 2 bên để đọc lại khi cần (xem _reread_mrz_line1).
+                    region['text_region_padded'] = self._pad_mrz_region(cropped_image, x_min, y_min, x_max, y_max)
+                fieldname_textregion_score.append(region)
             
             # Clean up tensors for this result
             del boxes_xyxy, boxes_xywh, scores, classes, cropped_image
@@ -172,25 +176,48 @@ class IdCardOCRService:
     # Dòng 1 có 30 ký tự: nửa trái ~ 'IDVNM' + D + c1 + 2 số mã tỉnh, nửa phải ~ c1 + P + D + '<<' + c2;
     # chồng lấn ~4-6 ký tự để ghép. Thử lần lượt, dừng ở cặp đầu tiên ghép được.
     MRZ_LINE1_SPLITS = ((0.58, 0.42), (0.62, 0.38))
+    # Nới mỗi bên vùng MRZ theo tỉ lệ chiều rộng (~1.5 ký tự / 30) khi đọc lại: box YOLO sát chữ
+    # làm ký tự cuối dòng (check digit) nằm ngay mép ảnh và hay bị đọc sai ('<<2' thành '<<4').
+    MRZ_REREAD_PAD_RATIO = 0.05
 
-    def _reread_mrz_line1(self, region_bgr: np.ndarray, text: str) -> str:
+    def _pad_mrz_region(self, card: np.ndarray, x_min: int, y_min: int, x_max: int, y_max: int) -> np.ndarray:
+        """Cắt lại vùng MRZ nới rộng 2 bên; phần vượt ra ngoài ảnh thẻ thì lặp lại pixel mép."""
+        pad = max(1, int(round((x_max - x_min) * self.MRZ_REREAD_PAD_RATIO)))
+        left, right = max(0, x_min - pad), min(card.shape[1], x_max + pad)
+        region = card[y_min:y_max, left:right]
+        missing_left, missing_right = pad - (x_min - left), pad - (right - x_max)
+        if missing_left > 0 or missing_right > 0:
+            region = cv2.copyMakeBorder(region, 0, 0, max(0, missing_left), max(0, missing_right),
+                                        cv2.BORDER_REPLICATE)
+        return region
+
+    def _reread_mrz_line1(self, region_bgr: np.ndarray, padded_bgr: Optional[np.ndarray], text: str) -> str:
         """
-        Đọc lại vùng MRZ dòng 1 theo 2 nửa chồng lấn khi bản đọc cả dòng không tự nhất quán
-        (rơi ký tự, sai check digit). Chỉ thay khi bản ghép qua is_valid_mrz_line1; ngược lại
-        giữ nguyên bản cũ để validate_mrz_id xử lý như trước.
+        Đọc lại vùng MRZ dòng 1 khi bản đọc cả dòng không tự nhất quán (rơi ký tự, sai check digit).
+        Thử lần lượt: cả dòng trên bản nới rộng 2 bên, rồi 2 nửa chồng lấn trên bản gốc và bản nới
+        rộng. Chỉ thay khi kết quả qua is_valid_mrz_line1; ngược lại giữ nguyên bản cũ để
+        validate_mrz_id xử lý như trước.
         """
         if not looks_like_mrz_line1(text) or is_valid_mrz_line1(text):
             return text
-        width = region_bgr.shape[1]
         try:
-            for left_end, right_start in self.MRZ_LINE1_SPLITS:
-                left = self._recognize(region_bgr[:, :int(width * left_end)])
-                right = self._recognize(region_bgr[:, int(width * right_start):])
-                merged = merge_mrz_line1_halves(left, right)
-                logger.debug(f"MRZ line 1 halves at {left_end}/{right_start}: {left} | {right}")
-                if merged:
-                    logger.info(f"MRZ line 1 re-read from split crop ({left_end}/{right_start})")
-                    return merged
+            if padded_bgr is not None:
+                full = self._recognize(padded_bgr)
+                logger.debug(f"MRZ line 1 padded full-line read: {full}")
+                if is_valid_mrz_line1(full):
+                    logger.info("MRZ line 1 re-read from padded crop")
+                    return full
+            crops = [('tight', region_bgr)] + ([('padded', padded_bgr)] if padded_bgr is not None else [])
+            for crop_name, crop in crops:
+                width = crop.shape[1]
+                for left_end, right_start in self.MRZ_LINE1_SPLITS:
+                    left = self._recognize(crop[:, :int(width * left_end)])
+                    right = self._recognize(crop[:, int(width * right_start):])
+                    merged = merge_mrz_line1_halves(left, right)
+                    logger.debug(f"MRZ line 1 {crop_name} halves at {left_end}/{right_start}: {left} | {right}")
+                    if merged:
+                        logger.info(f"MRZ line 1 re-read from {crop_name} split crop ({left_end}/{right_start})")
+                        return merged
         except Exception as e:
             logger.warning(f"MRZ line 1 re-read failed: {e}")
             return text
@@ -215,7 +242,8 @@ class IdCardOCRService:
             vietocr_text = self._recognize(region_data['text_region'])
             logger.info(f"Extracted text for field {str_cls}: {vietocr_text}")
             if str_cls == 'mrz':
-                vietocr_text = self._reread_mrz_line1(region_data['text_region'], vietocr_text)
+                vietocr_text = self._reread_mrz_line1(
+                    region_data['text_region'], region_data.get('text_region_padded'), vietocr_text)
             return {
                 'field_name': str_cls,
                 'text': vietocr_text,
