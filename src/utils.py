@@ -727,6 +727,63 @@ def validate_mrz_id(mrz: List[str], birth_place: Optional[str] = None) -> Tuple[
         return None, "MRZ line 1 ambiguous", 0
     return best, "", top
 
+# Dòng 1 đầy đủ: 'IDVNM' + D(9) + c1 + P(3) + D(9) + '<<' + c2 (30 ký tự).
+MRZ_LINE1_STRICT_RE = re.compile(r'^IDVNM(\d{9})(\d)(\d{3})(\d{9})<<(\d)$')
+# Ngưỡng nhận diện "có vẻ là dòng 1" để quyết định đọc lại: tiền tố ID rồi tới số.
+MRZ_LINE1_LOOKALIKE_RE = re.compile(r'^[I1L][D0O][A-Z<]{0,4}?[0-9OQDUILZSGTB]')
+# Phần chồng lấn tối thiểu (ký tự) khi ghép 2 nửa dòng 1 đọc riêng.
+MRZ_HALF_MIN_OVERLAP = 3
+
+
+def is_valid_mrz_line1(line: Optional[str]) -> bool:
+    """
+    Dòng 1 đọc đủ và tự nhất quán: đúng 30 ký tự, 2 bản số giấy tờ trùng nhau, c1 và c2 khớp,
+    mã tỉnh hợp lệ. Không dùng dòng 2, nên chỉ là điều kiện cần cho validate_mrz_id.
+    """
+    m = MRZ_LINE1_STRICT_RE.match(_normalize_mrz_line(line))
+    if not m:
+        return False
+    doc, c1, prov, doc2, c2 = m.groups()
+    return (doc == doc2 and prov in CCCD_PROVINCE_CODES
+            and mrz_check_digit(doc) == c1 and mrz_check_digit(prov + doc) == c2)
+
+
+def looks_like_mrz_line1(text: Optional[str]) -> bool:
+    """Chuỗi OCR có vẻ là dòng 1 (bắt đầu bằng 'ID...' rồi tới số), kể cả khi bị rơi ký tự."""
+    line = _normalize_mrz_line(text)
+    return bool(MRZ_LINE1_LOOKALIKE_RE.match(line)) and not MRZ_LINE2_RE.match(line)
+
+
+def merge_mrz_line1_halves(left: Optional[str], right: Optional[str]) -> Optional[str]:
+    """
+    Ghép dòng 1 từ 2 lần OCR nửa trái / nửa phải (cắt chồng lấn nhau) của cùng một dòng.
+
+    Model OCR (attention) hay nhảy cóc khi đọc cả dòng 1, vì số giấy tờ D lặp lại 2 lần trong
+    dòng: 'IDVNM192005199 4 056 192005199<<5' bị đọc thành 'IDVNM192005199005199<<5'. Mỗi nửa
+    chỉ chứa D một lần nên ít bị nhảy hơn.
+
+    Thử mọi độ chồng lấn (>= MRZ_HALF_MIN_OVERLAP), có bỏ 1 ký tự bị cắt dở ở mép mỗi nửa; chỉ
+    giữ bản ghép qua is_valid_mrz_line1. Trả về bản ghép nếu chỉ có đúng một bản, ngược lại None.
+    """
+    left, right = _normalize_mrz_line(left), _normalize_mrz_line(right)
+    prefix = MRZ_LINE1_PREFIX_RE.match(left)
+    if not prefix or not right:
+        return None
+    # Sau tiền tố chỉ có số và '<': sửa các chữ hay bị đọc nhầm thành số.
+    left_body = left[prefix.end():].translate(MRZ_DIGIT_CONFUSABLES)
+    right = right.translate(MRZ_DIGIT_CONFUSABLES)
+    found: Set[str] = set()
+    for drop_left in (0, 1):
+        a = left_body[:len(left_body) - drop_left]
+        for drop_right in (0, 1):
+            b = right[drop_right:]
+            for k in range(MRZ_HALF_MIN_OVERLAP, min(len(a), len(b)) + 1):
+                if a[-k:] == b[:k]:
+                    merged = 'IDVNM' + a + b[k:]
+                    if is_valid_mrz_line1(merged):
+                        found.add(merged)
+    return found.pop() if len(found) == 1 else None
+
 def validate_front_id(text: Optional[str]) -> Tuple[Optional[str], str]:
     """Số CCCD đọc từ mặt trước phải đúng 12 chữ số (Luật Căn cước 2023, Điều 12)."""
     id_text = re.sub(r'\s+', '', text or '')

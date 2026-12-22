@@ -17,6 +17,9 @@ from utils import (
     map_text2card,
     correct_image_orientation,
     ensure_valid_id,
+    is_valid_mrz_line1,
+    looks_like_mrz_line1,
+    merge_mrz_line1_halves,
     CCCD_PROVINCE_CODES
 )
 from qr_decoder import QRDecoder, is_cc_qr, parse_cc_qr_id
@@ -158,6 +161,42 @@ class IdCardOCRService:
 
         return fieldname_textregion_score
 
+    def _recognize(self, region_bgr: np.ndarray) -> str:
+        """OCR một vùng chữ (ảnh BGR) bằng VietOCR."""
+        cropped_img = cv2.cvtColor(region_bgr, cv2.COLOR_BGR2RGB)
+        img = process_input(cropped_img, self.vietocr_cf['dataset']['image_height'],
+                            self.vietocr_cf['dataset']['image_min_width'], self.vietocr_cf['dataset']['image_max_width'])
+        return self.vocab.decode(translate_onnx(img, self.rec_model)[0].tolist())
+
+    # Vị trí cắt (tỉ lệ theo chiều rộng vùng MRZ) cho nửa trái / nửa phải khi đọc lại dòng 1.
+    # Dòng 1 có 30 ký tự: nửa trái ~ 'IDVNM' + D + c1 + 2 số mã tỉnh, nửa phải ~ c1 + P + D + '<<' + c2;
+    # chồng lấn ~4-6 ký tự để ghép. Thử lần lượt, dừng ở cặp đầu tiên ghép được.
+    MRZ_LINE1_SPLITS = ((0.58, 0.42), (0.62, 0.38))
+
+    def _reread_mrz_line1(self, region_bgr: np.ndarray, text: str) -> str:
+        """
+        Đọc lại vùng MRZ dòng 1 theo 2 nửa chồng lấn khi bản đọc cả dòng không tự nhất quán
+        (rơi ký tự, sai check digit). Chỉ thay khi bản ghép qua is_valid_mrz_line1; ngược lại
+        giữ nguyên bản cũ để validate_mrz_id xử lý như trước.
+        """
+        if not looks_like_mrz_line1(text) or is_valid_mrz_line1(text):
+            return text
+        width = region_bgr.shape[1]
+        try:
+            for left_end, right_start in self.MRZ_LINE1_SPLITS:
+                left = self._recognize(region_bgr[:, :int(width * left_end)])
+                right = self._recognize(region_bgr[:, int(width * right_start):])
+                merged = merge_mrz_line1_halves(left, right)
+                logger.debug(f"MRZ line 1 halves at {left_end}/{right_start}: {left} | {right}")
+                if merged:
+                    logger.info(f"MRZ line 1 re-read from split crop ({left_end}/{right_start})")
+                    return merged
+        except Exception as e:
+            logger.warning(f"MRZ line 1 re-read failed: {e}")
+            return text
+        logger.info("MRZ line 1 re-read did not give a consistent line; keeping the full-line reading")
+        return text
+
     def _extract_text_region(self, region_data: Dict[str, Any]) -> Dict[str, Any]:
         """Extract text from a single region using VietOCR.
         
@@ -173,21 +212,10 @@ class IdCardOCRService:
         score = region_data['score']
         
         try:
-            
-            # Convert image for OCR
-            cropped_img = cv2.cvtColor(region_data['text_region'], cv2.COLOR_BGR2RGB)
-            # Process input image - returns numpy array ready for ONNX inference
-            img = process_input(cropped_img, self.vietocr_cf['dataset']['image_height'], 
-                            self.vietocr_cf['dataset']['image_min_width'], self.vietocr_cf['dataset']['image_max_width'])  
-            
-            # Process with ONNX model - no need for additional np.array conversion
-            vietocr_text = translate_onnx(img, self.rec_model)[0].tolist()
-            vietocr_text = self.vocab.decode(vietocr_text)
-            
-            # Clean up variables to prevent memory leaks
-            del cropped_img, img
-            
+            vietocr_text = self._recognize(region_data['text_region'])
             logger.info(f"Extracted text for field {str_cls}: {vietocr_text}")
+            if str_cls == 'mrz':
+                vietocr_text = self._reread_mrz_line1(region_data['text_region'], vietocr_text)
             return {
                 'field_name': str_cls,
                 'text': vietocr_text,
