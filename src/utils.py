@@ -962,6 +962,21 @@ def split_address(address: str, two_level: bool) -> Dict[str, str]:
         "street": ', '.join(street_parts),
     }
 
+def normalize_sex(text: str) -> str:
+    """
+    Chuẩn hoá giới tính OCR về đúng "Nam" / "Nữ" (thẻ in hoa hoặc thường tuỳ mẫu; OCR có thể mất dấu).
+    Không nhận ra thì giữ nguyên giá trị OCR, không đoán.
+    """
+    # NFD tách dấu khỏi chữ cái (ữ -> u + 2 dấu), sau đó chỉ giữ a-z.
+    key = re.sub(r'[^a-z]', '', unicodedata.normalize('NFD', text).lower())
+    if key == 'nam':
+        return 'Nam'
+    if key == 'nu':
+        return 'Nữ'
+    if text.strip():
+        logger.warning(f"Unrecognized sex value {text!r}; keeping OCR text")
+    return text
+
 def map_text2card(fieldname_text: Dict[str, Dict[str, Any]], require_type: str, require_side: str) -> Dict[str, Any]:
     """
     Map extracted text fields to card structure.
@@ -1023,6 +1038,7 @@ def map_text2card(fieldname_text: Dict[str, Dict[str, Any]], require_type: str, 
                 data[target_field+'_prob'] = score
                 average_score+=score
                 cnt+=1
+        data['sex'] = normalize_sex(data['sex'])
         # Parse MRZ sau vòng lặp để có nơi đăng ký khai sinh ('home', chỉ mặt sau thẻ CC) làm gợi ý mã tỉnh.
         # Parse cả khi thiếu dòng: parse_mrz tự nhận diện từng dòng theo nội dung.
         birth_place = data.get('home') if require_side == 'back' else None
