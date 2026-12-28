@@ -34,3 +34,5 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+/train_src/
