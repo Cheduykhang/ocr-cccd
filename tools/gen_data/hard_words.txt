@@ -1,0 +1,13 @@
+# Chữ model hay đọc sai, mỗi dòng một chuỗi ĐÚNG. Script sẽ sinh thêm ảnh cho các chuỗi này.
+Ea Tiêu, Cư Kuin, Đắk Lắk
+Buôn Ea Tiêu
+Cư Kuin, Đắk Lắk
+NHÃ
+PHONG NHÃ
+THANH NHÃ
+# Đối chứng cho NHÃ, để model phân biệt dấu chứ không đoán theo tần suất
+NHÀ
+NHÂN
+HỮU NHÂN
+THANH NHÀN
+NHÂM
