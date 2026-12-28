@@ -34,3 +34,24 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Ảnh và nhãn sinh bởi tools/gen_data
+/train_data/
+
+# Dataset tải từ Roboflow (ảnh giấy tờ thật), giải nén ở thư mục gốc
+/train/
+/valid/
+/test/
+/data.yaml
+/README.dataset.txt
+/README.roboflow.txt
+
+# Crop debug và kết quả đánh giá OCR: chứa dữ liệu cá nhân
+/debug_crops/
+/ketqua*.txt
+
+# Checkpoint khi train
+*.pth
+*.pt
+/weights/
+/checkpoint/
