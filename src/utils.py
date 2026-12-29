@@ -326,7 +326,8 @@ ISSUE_LOC = {
 #         [14] check digit số giấy tờ, [15:27] số CCCD 12 số, [29] check digit số CCCD.
 # OCR hay làm rơi/thừa/nhầm ký tự nên dòng 1 được nhận theo cấu trúc (tiền tố ID ngắn + khối
 # số dài), không cắt theo vị trí cố định.
-MRZ_LINE1_PREFIX_RE = re.compile(r'^[I1L][D0O]?[A-Z<]{0,4}?(?=\d)')  # 'ID' + mã quốc gia (có thể sai)
+# 'ID' + mã quốc gia (có thể sai); hoặc chữ 'I' đầu bị sai/mất nhưng còn 'DVNM' ('TDVNM070...').
+MRZ_LINE1_PREFIX_RE = re.compile(r'^(?:[I1L][D0O]?[A-Z<]{0,4}?|[A-Z0-9]?[D0O]VNM[A-Z<]?)(?=\d)')
 MRZ_LINE1_DIGITS_RE = re.compile(r'([0-9OQDUILZSGTB]+)(?:<+([0-9OQDUILZSGTB]+))?')
 MRZ_LINE1_MIN_DIGITS = 18
 # Dòng 1 mất tiền tố 'IDVNM' chỉ nhận khi khối số gần đủ 22 số (9 + 1 + 12).
@@ -780,8 +781,8 @@ def _validate_mrz_id_checked(mrz: List[str], birth_place: Optional[str] = None) 
 
 # Dòng 1 đầy đủ: 'IDVNM' + D(9) + c1 + P(3) + D(9) + '<<' + c2 (30 ký tự).
 MRZ_LINE1_STRICT_RE = re.compile(r'^IDVNM(\d{9})(\d)(\d{3})(\d{9})<<(\d)$')
-# Ngưỡng nhận diện "có vẻ là dòng 1" để quyết định đọc lại: tiền tố ID rồi tới số.
-MRZ_LINE1_LOOKALIKE_RE = re.compile(r'^[I1L][D0O][A-Z<]{0,4}?[0-9OQDUILZSGTB]')
+# Ngưỡng nhận diện "có vẻ là dòng 1" để quyết định đọc lại: tiền tố ID (hoặc '?DVNM') rồi tới số.
+MRZ_LINE1_LOOKALIKE_RE = re.compile(r'^(?:[I1L][D0O][A-Z<]{0,4}?|[A-Z0-9]?[D0O]VNM)[0-9OQDUILZSGTB]')
 # Phần chồng lấn tối thiểu (ký tự) khi ghép 2 nửa dòng 1 đọc riêng.
 MRZ_HALF_MIN_OVERLAP = 3
 
