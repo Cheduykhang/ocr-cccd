@@ -11,6 +11,7 @@ import datetime as dt
 import math
 import os
 import random
+import re
 import sys
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
@@ -26,18 +27,27 @@ BASE_YML = HERE.parents[1] / 'src/vietocrOnnxModule/config/base.yml'
 
 # Tỉ lệ số ảnh mỗi loại.
 FIELD_WEIGHTS = {'address': 34, 'name': 20, 'mrz1': 10, 'mrz2': 6, 'mrz3': 8, 'date': 10, 'id': 5,
-                 'hard': 5, 'misc': 2}
+                 'hard': 5, 'misc': 2, 'iden': 6, 'ethnic': 6, 'highland': 3}
 # Trên thẻ: giá trị in Arial thường, số CCCD Arial đậm, MRZ OCR-B. Thêm ít font khác cho đỡ học vẹt.
 TEXT_FONTS = ['arial.ttf'] * 17 + ['arialbd.ttf', 'tahoma.ttf', 'segoeui.ttf']
 ID_FONT, LABEL_FONT = 'arialbd.ttf', 'arialbi.ttf'
 # Màu nền thẻ (RGB): xanh ngọc, xanh nhạt, vàng kem, hồng nhạt.
 CARD_COLORS = [(140, 205, 200), (165, 215, 205), (190, 222, 215), (225, 222, 190), (232, 212, 180), (225, 205, 195)]
 LABELS = ['Nơi thường trú / Place of residence:', 'Quê quán / Place of origin:', 'Họ và tên / Full name:',
-          'Ngày sinh / Date of birth:', 'Giới tính / Sex:', 'Quốc tịch / Nationality:', 'Có giá trị đến:']
+          'Ngày sinh / Date of birth:', 'Giới tính / Sex:', 'Quốc tịch / Nationality:', 'Có giá trị đến:',
+          'Đặc điểm nhận dạng / Personal identification:']
+# Đặc điểm nhận dạng ở mặt sau CCCD, vd 'Sẹo chấm C:1cm trên sau cánh mũi phải'.
+MARKS = ['Nốt ruồi'] * 5 + ['Sẹo chấm'] * 5 + ['Sẹo', 'Sẹo thẳng', 'Sẹo lồi', 'Sẹo lõm', 'Sẹo mổ', 'Bớt', 'Tàn nhang']
+MARK_WAYS = ['trên sau', 'trên trước', 'dưới sau', 'dưới trước', 'trên', 'dưới', 'sau', 'trước']
+MARK_SPOTS = ['cánh mũi', 'mép', 'đuôi mắt', 'đầu mắt', 'khóe mắt', 'mắt', 'đuôi lông mày', 'đầu lông mày', 'lông mày',
+              'đầu mày', 'đuôi mày', 'gò má', 'má', 'dái tai', 'tai', 'thái dương', 'cằm', 'mí mắt', 'khóe miệng', 'cổ']
 
 SURNAMES = ('Nguyễn Trần Lê Phạm Hoàng Huỳnh Phan Vũ Võ Đặng Bùi Đỗ Hồ Ngô Dương Lý Đinh Trịnh Đoàn Mai Lương '
             'Tô Trương Hà Tạ Phùng Quách Thạch Kiều Lò Vàng Giàng Sùng Thào Hạng Lầu Tẩn Chảo Nông Hoàng Bế Ma '
             'Quàng Cà Lường Mùa Cứ Sơn Kim Danh Châu Khổng Nghiêm Ninh Viên Uông Tăng Từ Ứng Triệu Bàn Chu').split()
+# Tỉ lệ (%) gần với thực tế; các họ còn lại chia đều phần còn dư để vẫn có mặt nhưng không lấn át.
+COMMON_SURNAMES = {'Nguyễn': 31, 'Trần': 11, 'Lê': 9, 'Phạm': 7, 'Hoàng': 4, 'Huỳnh': 4, 'Phan': 4, 'Vũ': 3, 'Võ': 3,
+                   'Đặng': 2, 'Bùi': 2, 'Đỗ': 2, 'Hồ': 1.5, 'Ngô': 1.5, 'Dương': 1}
 MIDDLES = ('Văn Thị Hữu Đức Minh Ngọc Thanh Quốc Xuân Thu Hồng Kim Gia Bảo Đình Công Quang Phương Thùy Mỹ Diệu '
            'Khánh Hoài Tuấn Trọng Nhật Như Tường Bích Ánh Mai Yến Thúy Duy Tấn Phước').split()
 GIVENS = ('Anh Bình Châu Dũng Duyên Đạt Giang Hà Hải Hạnh Hiếu Hòa Hương Khoa Kiên Lan Linh Loan Long Ly Mẫn Nam '
@@ -49,11 +59,68 @@ TONE_GROUPS = [g.split() for g in (
     'Nhã Nhà Nhả Nhá Nhạ Nhâm Nhân', 'Mẫn Mẩn Mận Mần Mân Mãn', 'Vĩ Vỉ Vì Vị Vi', 'Vũ Vủ Vù Vụ Vu',
     'Dũng Dủng Dùng Dụng Dung', 'Mỹ Mỷ Mỳ Mỵ My', 'Diễm Diểm Diềm Diệm Diêm', 'Viễn Viển Viền Viện Viên',
     'Hãn Hản Hàn Hạn Hân Hận', 'Lã Lả Là Lạ La', 'Nhẫn Nhẩn Nhần Nhận Nhân', 'Lữ Lử Lừ Lự Lư',
+    'Thức Thúc Thực Thục Thư', 'Khôi Khởi Khới Khội Khoi', 'Vĩnh Vinh Vính Vịnh Vình', 'Mạnh Manh Mành Mảnh Mãnh',
+    'Trượng Trương Trường Trưởng Trướng', 'Lợi Lơi Lới Lời Lội Lôi', 'Lệ Lê Lễ Lề Lế', 'Hợp Hớp Hộp Họp Hóp',
     'Hải Hãi Hài Hại Hai', 'Thảo Thão Thào Thạo Thao', 'Bảo Bão Bào Bạo Bao', 'Thủy Thũy Thùy Thụy Thúy')]
-# Tên các dân tộc thiểu số: họ/tên lạ là chỗ model hay sai.
-ETHNIC = ('H\' Y Ksor Rơ Châm Siu Kpă Nay Rmah Ayun Êban Niê Kđăm Mlô Buôn Yă Knul Hđơk Byă Kbuôr Ktla Adrơng '
-          'Bkrông Kniên Mjao Krông Ka Să K\' Brếu Plong Jrang Cil Kră Jăn Liêng Hót Đinh Hrê Blong Phlong Drăng '
-          'Bdap Kông Êñuôl Hwing Ayŭn Nhơm Kơ Pui Jing Hmok').split()
+# Tên người dân tộc thiểu số theo cấu trúc từng nhóm: (các họ, các chữ đệm, các tên). '' là không có chữ đệm.
+_split = lambda text: [w.strip() for w in text.split('|')]
+ETHNIC_GROUPS = [
+    # H'Mông
+    (_split('Giàng|Thào|Vàng|Sùng|Hạng|Lầu|Mùa|Cứ|Ma|Chang|Hờ|Lừ|Tráng|Sính|Cư|Vừ|Lò|Hầu|Ly|Và|Xồng|Mã|Thò|Cháng'),
+     _split('A|A|A|Thị|Thị|Seo|Mí|Bá|Chứ|Nhè|Y|Láo|Văn'),
+     _split('Páo|Mỷ|Chứ|Dợ|Sình|Pháng|Dí|Sáu|Của|Tủa|Chống|Lềnh|Dế|Súa|Pàng|Vư|Nhà|Sử|Cở|Lử|Lềnh|Giống|Say|Phử|Chú|Thắng|'
+            'Dính|Mẩy|Dúa|Mỵ|Sài|Chá|Ký|Tính|Sầu|Khua|Mảy|Pó|Lỳ|Xá|Vảng|Cáng|Hử|Máy|Dở|Xuấn')),
+    # Dao, Hà Nhì, Giáy
+    (_split('Tẩn|Chảo|Phàn|Lý|Bàn|Triệu|Đặng|Lò|Phùng|Chu|Sừng|Vù|Pờ|Khoàng|Lù|Vùi|Hoàng|Tẩn'),
+     _split('Láo|Mùi|Duần|Sành|Dào|Phù|Mẩy|Tả|Chòi|Lở|Xe|Gì|Go|Seo|Phủ|Vần|Chìn|Sài|Kiềm|Ông'),
+     _split('Tả|Pham|Khé|Kinh|Lở|San|Mẩy|Sếnh|Phấu|Chẳn|Nhàn|Vạng|Ú|Chiêu|Quẩy|Khoàn|Tịnh|Pú|Xá|Xó|Hừ|Chừ|Giá|Díu|Cáo|Pao|Liều|Chài')),
+    # Thái, Tày, Nùng, Mường
+    (_split('Lò|Quàng|Cà|Lường|Tòng|Vì|Hà|Cầm|Bạc|Điêu|Lù|Nông|Bế|Hoàng|Lộc|Vi|Lục|Ma|Triệu|Đàm|Nguyễn|Bùi|Quách|Lèo|Hoàng|Mè|Ngần|Lô|Lữ|Kha'),
+     _split('Văn|Văn|Văn|Thị|Thị|Thị|Đình|Thanh|Minh|Thế'),
+     _split('Pâng|Hặc|Dèn|Ín|Pọm|Ún|Xôm|Panh|Inh|Phanh|Tướng|Hặc|Biên|Pánh|Chựa|Ơn|Hịa|Pản|Pỏm|Lả|Ỏm|Yêu|Dọn|Thiên|Nọi|Chiêm|Slì|Dìn|'
+            'Coóng|Phẩy|Nhình|Sẩm|Khằm|Dỉn|Thim|Bủn|Ngoan|Tẩu|Viển|Sơi|Xuyến|Liểm|Diện|Hoản|Tiện')),
+    # Ê Đê, M'Nông: Y (nam), H' (nữ) đứng trước, họ đứng cuối (đảo vị trí ở ethnic_person)
+    (_split("Y|Y|H'|H'|H'|H"),
+     _split('Blim|Thuyên|Len|Nguyệt|Bhiông|Djuê|Krai|Wing|Bliu|Khăm|Nuel|Hoan|Kuốp|Dhăm|Suê|Jŭn|Mrang|Yer|Phiên|Đim|Bung|Jút|Tlam|'
+            'Wer|Lui|Blơn|Ruê|Kiều|Trinh|Ngân|Diêm|Quyên|Thương|Bia|Mai|Rơi|Nhiên|Đoan|Luyn|Ngoan|Sen|Hạnh|Loan'.replace('Jŭn|', '')),
+     _split('Niê|Êban|Mlô|Kbuôr|Byă|Ksơr|Ayun|Kđăm|Knul|Hđơk|Adrơng|Buôn Yă|Buôn Krông|Niê Kđăm|Hmok|Bkrông|Mjâo|Hwing|Ktla|Êñuôl|'
+            'Kpơr|Arul|Bdap|Rlưk|Bing|Bya|Kriêng|Ndu|Rchăm|Liêng Hót'.replace('Êñuôl|', 'Ênuôl|'))),
+    # Gia Rai, Ba Na, Xơ Đăng
+    (_split('Rơ Châm|Rơ Mah|Siu|Ksor|Kpă|Rmah|Nay|Kpuih|Rah Lan|Hiao|Ksor|Puih|Rơ Lan|Đinh|Rcom|Ayun|A|A|Y|Y'),
+     _split("|||H'|H'|Thị|Văn|"),
+     _split('Hlui|Bia|Phước|Tâm|Hyưh|Blưnh|Lan|Thưk|Chơn|Hmrik|Djoan|Alê|Jú|Blôi|Thoan|Nhiên|Khưh|Glơh|Pơi|Byin|Huệ|Bích|Khiêm|Thiu|'
+            'Phiơi|Nghĩa|Thảo|Blông|Hrit|Mơ|Khải|Đen|Phyưn|Klơng|Ngơi|Thik|Lưr|Bơm|Djrang|Tơn|Hnun')),
+    # Cơ Ho, Chu Ru, Mạ
+    (_split("K'|K'|Ka|Ka|Kơ Să|Cil|Lơ Mu|Kra Jăn|Liêng Hót|Bon Tô|Đa Gout|Rơ Ông|Pang Ting|Bon Niêng|Lơ Mu|Cil Múp|Liêng Jrang|Ndu|Ma|Ya|Tou Prong|Da Cat"),
+     _split("||||Ha|Ha|K'|Sa|Ka"),
+     _split('Brôi|Brèo|Să|Thuyên|Giang|Liêng|Nga|Kar|Brếu|Dệp|Nhọi|Duyên|Hẹn|Phượng|Póh|Mbrẹ|Win|Tham|Krang|Đoan|Loan|Brẽ|Tuấn|Nhẹp|Hoàng|Dương|Bốt|Lộc|Ẻo|Glẽ|Vẻ|Srai')),
+    # Cơ Tu, Bru, Tà Ôi, Giẻ Triêng, Co, Hrê, Raglai
+    (_split('Alăng|Zơrâm|Blúp|Bríu|Coor|Arất|Pơloong|Bhling|Bnướch|Tơ Ngôl|Hôih|Riah|Hồ|Kăn|Pinăng|Chamaléa|Katơr|Đinh|Phạm|Zơ Râm|'
+            'Bhnướch|Hiên|Kring|Lê|Ta Dur|Mang|Cao|Pi Năng|Cha Ma Léa|Ka Tơr|Tà Yên|Hồ Văn'),
+     _split('Thị|Thị|Thị|Văn|Văn||||A'),
+     _split('Nhuân|Buôn|Liếc|Nghệ|Blúi|Rể|Nhấp|Đhớ|Bhuốch|Xưng|Crói|Nghêl|Avô|Tréo|Lơi|Khuyên|Sính|Thủy|Xôn|Kiếu|Mới|Đêl|Ngói|Tiên|'
+            'Dếch|Bhríu|Hon|Bảy|Vẽ|Trố|Pưn|Cươi|Rối|Chiến|Tín|Ớ|Ngước|Lữu|Rẻo|Thiết')),
+    # Khmer, Chăm
+    (_split('Thạch|Sơn|Kim|Danh|Chau|Néang|Lâm|Trà|Lý|Châu|Neáng|Tiên|Trượng|Bá|Quảng|Đàng|Thập|Lưu|Hứa|Kiều|Báo|Đạo|Từ|Huỳnh|Thành|Dụng|Lộ'),
+     _split('Thị|Thị|Sóc|Sà|Sô|Ngọc|Thành|Sa|Na|Chanh|Văn||Minh|Trung|Xuân'),
+     _split('Rây|Phia|Kha|Phơn|Sang|Rinh|Khêl|Rươne|Thia|Sết|Phol|Thươne|Som Nang|Đa Ra|Sô Phal|Khuôl|Chênh|Si Phone|Hên|Oanh Na|Khâu|'
+            'Oanh|Phi Rum|Ry Na|Ươl|Hiên|Thiệu|Hạnh|Dậm|Thuận|Mỗ|Hiển|Nhuận|Sử|Đại|Ngụy|Khoan|Tẩn|Lãm|Ni|Rết|Vonl')),
+]
+# Tỉnh có nhiều địa danh dân tộc và dấu hiệu nhận ra các địa danh đó.
+HIGHLAND_CODES = {'002', '004', '006', '010', '011', '012', '014', '015', '020', '046', '049', '051', '058', '062', '064',
+                  '066', '067', '068'}
+HIGHLAND_RE = re.compile(r"\b(Ea|Cư|Ia|Chư|Đắk|Đăk|Đắc|Krông|Dliê|Kon|Đạ|Đưng|Lát|Tà|Nậm|Pa|Tả|Sín|Lùng|Huổi|Mường|Pú|Phìn|Lũng|"
+                         r"Xín|Hua|Mù|Púng|Chế|Bản|A|Sán|Pờ|Nà|Khâu|Sà|Mo|Ngọk|Rờ|Pô|Ya|Lơ|Hồ Thầu|Tủa|Sủng|Thài)\b|'|[wWjJzfF]")
+HIGHLAND_HAMLETS = ('Buôn Kuốp|Buôn Dhăm|Buôn Kô Tam|Buôn Hra Ea Tlă|Buôn Ea Mtă|Buôn Trấp|Buôn Cuôr Đăng|Buôn Akô Dhông|'
+                    "Buôn Drai Si|Buôn Tơng Jú|Buôn Mhăng|Buôn Alê A|Buôn Ko Siêr|Bon Bu Boong|Bon Đắk R'Moan|Bon Pi Nao|"
+                    "Bon Bu Prâng|Bon Jang Plei|Plei Mơ Nú|Plei Rbai|Plei Ku Roh|Làng Pleiku Bai|Làng Kte Kơn|Làng Bok Rei|"
+                    'Làng Mook Đen|Làng Ngol Tả|Làng Dăng|Làng Kép Ram|Thôn Kon Rờ Bàng|Thôn Đăk Rô Gia|Thôn Kon Hra Chót|'
+                    "Thôn Đạ Nghịt|Thôn Măng Lin|Thôn K' Rèn|Thôn Đạ Ra Hoa|Bản Huổi Só|Bản Nậm Pồ|Bản Hua Ngài|Bản Pá Vạt|"
+                    'Bản Tả Phìn|Bản Sín Chải|Bản Lùng Thàng|Bản Nà Tấu|Bản Phiêng Lơi|Bản Pú Nhung|Bản Tìa Dình|Bản Háng Lìa|'
+                    'Thôn Lũng Cẩm|Thôn Sủng Là|Thôn Khâu Vai|Thôn Séo Lủng|Thôn Thèn Pả|Thôn Mã Pì Lèng|Thôn Nà Phặc|Xóm Pác Bó|'
+                    'Xóm Lũng Vài|Xóm Khuổi Ky|Xóm Phja Đén|Thôn Tà Chải|Thôn Sâu Chua|Thôn Cát Cát|Thôn Lao Chải|Thôn Ý Linh Hồ|'
+                    "Thôn A Roàng|Thôn A Ka|Thôn Pa Hy|Thôn A Đeeng Par Lieng|Thôn Bhơ Hôồng|Thôn Pơ Ning|Thôn Tr'Hy|Thôn Ch'Nốc|"
+                    'Ấp Sóc Chùa|Ấp Phnôm Pi|Ấp Sóc Ruộng|Ấp Trà Kháo|Ấp Bưng Cốc|Ấp Tắc Gồng|Ấp Ô Tà Sóc|Ấp Bãi Xào Chót').split('|')
 
 HAMLETS = ['Buôn', 'Thôn', 'Bản', 'Ấp', 'Xóm', 'Tổ', 'Khu Phố', 'Làng', 'Khóm', 'Đội', 'Tổ Dân Phố', 'Số Nhà']
 HAMLET_NAMES = ('Ea Tiêu|Ea Kmar|Cư Êbur|Krông Ana|Ea Bông|Kniết|Tơng Jú|Akŏ Dhông|Êga|Jù|Mduk|Ea Sah|Pốk|Kõm|'
@@ -62,6 +129,25 @@ HAMLET_NAMES = ('Ea Tiêu|Ea Kmar|Cư Êbur|Krông Ana|Ea Bông|Kniết|Tơng J�
 STREETS = ('Nguyễn Huệ|Lê Lợi|Trần Hưng Đạo|Phan Đình Phùng|Nguyễn Thị Minh Khai|Cách Mạng Tháng Tám|Lý Thường Kiệt|'
            'Hoàng Quốc Việt|Điện Biên Phủ|Nguyễn Hữu Thọ|Võ Văn Kiệt|Huỳnh Tấn Phát|Tôn Đức Thắng|Quốc Lộ 1A').split('|')
 UNIT_PREFIXES = ('Thành phố ', 'Thị trấn ', 'Thị xã ', 'Phường ', 'Quận ', 'Huyện ', 'Tỉnh ', 'Xã ')
+
+
+ABBREVIATIONS = {'Thị trấn ': ['TT. ', 'TT ', 'TT.'], 'Thành phố ': ['TP. ', 'TP ', 'TP.'], 'Thị xã ': ['TX. ', 'TX '],
+                 'Phường ': ['P. ', 'P.'], 'Quận ': ['Q. ', 'Q.']}
+
+
+# 'Hoà' -> 'Hòa', 'Thuỷ' -> 'Thủy': kiểu đặt dấu thường gặp trên thẻ. Bỏ qua 'Quý', 'Quỳ'.
+_NEW_TONE = {a + b: c + d for a, bs, cs, d in (('o', 'àáảãạ', 'òóỏõọ', 'a'), ('o', 'èéẻẽẹ', 'òóỏõọ', 'e'),
+                                               ('u', 'ỳýỷỹỵ', 'ùúủũụ', 'y')) for b, c in zip(bs, cs)}
+_NEW_TONE_RE = re.compile(r'(?<![qQ])(' + '|'.join(_NEW_TONE) + r')(?!\w)')
+
+
+def old_tone_style(text):
+    return _NEW_TONE_RE.sub(lambda m: _NEW_TONE[m.group()], text)
+
+
+def to_label(text):
+    """Nhãn luôn có dấu cách sau phẩy, kể cả khi chữ in trên ảnh dính liền ('Đô Thành,Phường 4')."""
+    return re.sub(r',(?=[^\s\d])|(?<!\d),(?=\d)', ', ', text)  # giữ nguyên số thập phân '1,5cm'
 
 
 def nfc(text):
@@ -108,51 +194,162 @@ class TextSource:
             for r in items:
                 self.by_province.setdefault((kind, r[1]), []).append(r)
 
+    def surname(self):
+        roll = self.rng.random() * 100
+        for name, share in COMMON_SURNAMES.items():
+            roll -= share
+            if roll < 0:
+                return name
+        return self.rng.choice(SURNAMES)
+
     def person(self):
         r = self.rng
-        if r.random() < 0.25:
-            words = r.sample(ETHNIC, r.randint(2, 4))
+        if r.random() < 0.1:
+            return self.ethnic_person()
         else:
             given = r.choice(GIVENS)
             if r.random() < 0.35:
                 group = r.choice(TONE_GROUPS)
                 given = group[0] if r.random() < 0.5 else r.choice(group[1:])
-            words = [r.choice(SURNAMES)] + r.sample(MIDDLES, r.choice([0, 1, 1, 1, 2])) + [given]
+            words = [self.surname()] + r.sample(MIDDLES, r.choice([0, 1, 1, 1, 2])) + [given]
         return nfc(' '.join(words))
+
+    def ethnic_person(self):
+        r = self.rng
+        surnames, middles, givens = r.choice(ETHNIC_GROUPS)
+        first, middle, last = r.choice(surnames), r.choice(middles), r.choice(givens)
+        # Khoảng một phần năm mang tên phổ thông, như trên thẻ thật.
+        if r.random() < 0.2 and not first.startswith(('Y', 'H')):
+            last = r.choice(GIVENS)
+        return nfc(f'{first} {middle} {last}')
+
+    def ethnic(self):
+        return self.ethnic_person().upper()
+
+    def highland(self):
+        """Địa danh vùng dân tộc: thôn/buôn/bản, hoặc xã, huyện, tỉnh."""
+        r = self.rng
+        if r.random() < 0.35:
+            return r.choice(HIGHLAND_HAMLETS) + r.choice(['', '', '', f' {r.randint(1, 9)}'])
+        rows = [p for p in self.places['old'] if p[1] in HIGHLAND_CODES and HIGHLAND_RE.search(p[2])]
+        _, _, ward, district, province = r.choice(rows)
+        text = ', '.join(old_tone_style(self.unit(u)) for u in (ward, district, province))
+        return self.wrap(text, 41, 41)[0].rstrip(',')
 
     def name(self):
         return self.person().upper()
 
-    def address(self):
+    def unit(self, name):
+        """Tên đơn vị như in trên thẻ: thường bỏ cấp, có khi viết tắt (TT., TP) hoặc viết đủ."""
+        r = self.rng
+        for prefix, shorts in ABBREVIATIONS.items():
+            if name.startswith(prefix):
+                roll = r.random()
+                if roll < 0.25:
+                    return r.choice(shorts) + name[len(prefix):]
+                if roll < 0.5:
+                    return name
+        return short_unit(name) if r.random() < 0.9 else name
+
+    def house_number(self):
+        r = self.rng
+        n = lambda hi: r.randint(1, hi)
+        return r.choice([
+            lambda: str(n(999)), lambda: f"{n(400)}{r.choice('ABCD')}", lambda: f'{n(400)}/{n(99)}',
+            lambda: f"{n(400)}/{n(60)}/{n(30)}{r.choice(['', '', 'A', 'B'])}", lambda: f'{n(900)}/{n(60)}/{n(30)}/{n(20)}',
+            lambda: f"{r.choice('ABCDEFG')}{n(20)}/{n(60)}{r.choice(['', 'A', 'D'])}", lambda: f'Số {n(400)}',
+            lambda: f'Số Nhà {n(400)}', lambda: f'Số {n(90)} Ngõ {n(400)}', lambda: f'Số {n(50)} Ngách {n(60)} Ngõ {n(400)}',
+            lambda: f'{n(50)} Ngách {n(400)}/{n(30)}', lambda: f'{n(200)} Hẻm {n(90)}'])()
+
+    def detail(self):
+        """Phần thôn/ấp/số nhà/chung cư, gồm cả các kiểu viết tắt gặp trên thẻ thật."""
+        r = self.rng
+        roll = r.random()
+        if roll < 0.3:
+            street = r.choice(STREETS)
+            if r.random() < 0.12:  # 'Huỳnh Tấn Phát' -> 'H.Tấn Phát'
+                first, _, rest = street.partition(' ')
+                street = f'{first[0]}.{rest}'
+            text = f"{self.house_number()}{r.choice([' ', ' ', ' ', ', ', ''])}{street}"
+        elif roll < 0.38:
+            flat = r.choice([f"{r.choice('ABCDEH')}{r.randint(1, 25)}.{r.randint(1, 30):02d}",
+                             f"{r.choice('ABC')}-{r.randint(1, 30)}-{r.randint(1, 20):02d}",
+                             f"{r.randint(101, 3520)} Ct{r.randint(1, 9)}{r.choice(['', 'A', 'b', 'c'])}",
+                             f"{r.randint(1, 400)} Lô {r.choice('ABCD')}"])
+            text = f"{flat} {r.choice(['C/C', 'C/c', 'c/c', 'CC', 'Chung Cư', 'C/Xá', 'Cư Xá'])} {r.choice(HAMLET_NAMES)}"
+        else:
+            prefix = 'Ấp' if r.random() < 0.2 else r.choice(HAMLETS)
+            if prefix in ('Tổ', 'Đội', 'Tổ Dân Phố', 'Số Nhà') or r.random() < 0.3:
+                number = r.randint(1, 120)
+                text = f"{prefix} {f'{number:02d}' if r.random() < 0.15 else number}{r.choice([''] * 8 + ['A', 'B'])}"
+            else:
+                text = f"{prefix} {r.choice(HAMLET_NAMES)}{r.choice([''] * 4 + [f' {r.randint(1, 12)}'])}"
+        if r.random() < 0.22:
+            k = r.randint(1, 15)
+            text += r.choice([', ', ', ', ' ', ' - ']) + r.choice(
+                [f'KP{k}', f'KP {k}', f'Khu Phố {k}', f'Khu phố {k}', f'Khu {k}', f'K{k}', f'Tổ {k}', f'Ấp {k}', f'Thôn {k}',
+                 f'Khối {k}', f'TDP {k}'])
+        text = text.replace('Tổ Dân Phố', r.choice(['Tổ Dân Phố', 'Tổ Dân Phố', 'Tổ dân phố', 'TDP', 'Tdp']))
+        if r.random() < 0.03:
+            text = text.upper()
+        return text
+
+    def units(self):
+        """Xã, huyện, tỉnh."""
         r = self.rng
         kind = 'old' if r.random() < 0.65 else 'new'
         key = r.choice([k for k in self.by_province if k[0] == kind])
         _, _, ward, district, province = r.choice(self.by_province[key])
-        units = [short_unit(u) if r.random() < 0.85 else u for u in (ward, district, province) if u]
-        if units[-1] == 'Hồ Chí Minh' and r.random() < 0.5:
-            units[-1] = r.choice(['TP.Hồ Chí Minh', 'Tp Hồ Chí Minh', 'TP. Hồ Chí Minh'])
+        units = [self.unit(u) for u in (ward, district, province) if u]
+        if r.random() < 0.88:
+            units = [old_tone_style(u) for u in units]
+        for i, u in enumerate(units):
+            m = re.fullmatch(r'(Phường|Quận) (\d+)', u)
+            if m:
+                number = int(m[2])
+                units[i] = r.choice([u, u, f'{m[1]} {number:02d}', f'{m[1][0]}{number}', f'{m[1][0]}. {number}',
+                                     f'{m[1][0]}.{number}'])
+        if units[-1] == 'Hồ Chí Minh' and r.random() < 0.7:
+            units[-1] = r.choice(['TP.Hồ Chí Minh', 'Tp Hồ Chí Minh', 'TP. Hồ Chí Minh', 'TP. Hồ Chí Minh', 'TP. HCM', 'TP.HCM'])
+        return units
 
-        prefix = r.choice(HAMLETS)
-        if prefix in ('Tổ', 'Đội', 'Tổ Dân Phố', 'Số Nhà'):
-            detail = f'{prefix} {r.randint(1, 250)}'
+    def address(self):
+        """
+        Một dòng của địa chỉ. Trên thẻ, dòng đầu ngắn (nằm sau nhãn), phần còn lại xuống dòng dưới;
+        địa chỉ dài thì ngắt giữa cụm từ nên một dòng có thể bắt đầu hoặc kết thúc dở dang.
+        """
+        r = self.rng
+        units = self.units()
+        roll = r.random()
+        if roll < 0.4:  # quê quán, nơi sinh, hoặc dòng 2 của nơi thường trú
+            text = ', '.join(units)
+        elif roll < 0.48:
+            text = ', '.join(units[-2:])
+        elif roll < 0.68:
+            text = self.detail()
+            if len(text) > 24:
+                text = self.wrap(text, 24)[0]
         else:
-            detail = f'{prefix} {r.choice(HAMLET_NAMES) if r.random() < 0.7 else r.randint(1, 20)}'
-        if r.random() < 0.3:
-            detail = f"{r.randint(1, 999)}{r.choice(['', '', 'A', 'B', f'/{r.randint(1, 99)}'])} {r.choice(STREETS)}"
+            text = r.choice(self.wrap(', '.join([self.detail()] + units), r.randint(11, 24)))
+        if len(text) > 41:
+            text = self.wrap(text, 41, 41)[0]
+        # Hiếm (khoảng 2% dòng trên thẻ thật) và chỉ ở địa chỉ dài có số nhà/chung cư: phẩy in dính liền chữ sau.
+        if roll >= 0.68 and r.random() < 0.08:
+            text = text.replace(', ', ',') if r.random() < 0.35 else text.replace(', ', ',', 1)
+        # Dấu phẩy cuối dòng có khi được in, có khi không.
+        return text if r.random() < 0.35 or not text.endswith(',') else text.rstrip(',')
 
-        if r.random() < 0.06:
-            block = f"{r.choice('ABCDEH')}{r.randint(1, 25)}.{r.randint(1, 30):02d}"
-            detail = f'{block} C/C {r.choice(HAMLET_NAMES)}'
-
-        # Địa chỉ in trên thẻ bị ngắt dòng, mỗi dòng là một box riêng.
-        style = r.random()
-        if style < 0.55:
-            return ', '.join(units)
-        if style < 0.75:
-            return detail + r.choice(['', ','])
-        if style < 0.9:
-            return ', '.join([detail, units[0]]) + r.choice(['', ','])
-        return ', '.join(units[-2:])
+    @staticmethod
+    def wrap(text, first, other=41):
+        lines, line = [], ''
+        for word in text.split(' '):
+            limit = first if not lines else other
+            if line and len(line) + 1 + len(word) > limit:
+                lines.append(line)
+                line = word
+            else:
+                line = f'{line} {word}'.strip()
+        return lines + [line]
 
     def _day(self, first, last):
         start, end = dt.date(first, 1, 1), dt.date(last, 12, 31)
@@ -193,6 +390,15 @@ class TextSource:
 
     def misc(self):
         return self.rng.choice(['Nam', 'Nữ', 'Việt Nam', 'Không thời hạn'])
+
+
+    def iden(self):
+        r = self.rng
+        size = r.choice(['1', '2', '3', '4', '5', '0,5', '1,5', '2,5']) + 'cm'
+        gap = r.choice([':', ':', ':', ': ', '.'])
+        text = f"{r.choice(MARKS)} C{gap}{size} {r.choice(MARK_WAYS)} {r.choice(MARK_SPOTS)} {r.choice(['trái', 'phải'])}"
+        # Trên thẻ, câu dài xuống dòng sau khoảng 30 ký tự và service đọc từng dòng.
+        return r.choice(self.wrap(text, 30, 30))
 
 
 # ---------------------------------------------------------------- dựng ảnh
@@ -260,8 +466,9 @@ class Renderer:
 
         # Lề quanh chữ: service cắt đúng box YOLO, không nới thêm, nên lề nhỏ và đôi khi lẹm nhẹ.
         m = lambda lo, hi: r.uniform(lo, hi) * th
+        top_margin = 0.25 if is_mrz else 0.12
         x1, x2 = pad - m(0.0, 0.2), pad + tw + m(0.0, 0.2)
-        y1, y2 = pad - m(-0.02, 0.12), pad + th + m(-0.02, 0.12)
+        y1, y2 = pad - m(-0.02, top_margin), pad + th + m(-0.02, top_margin)
 
         # Dòng chữ hơi nghiêng: lệch dọc tối đa ~12% chiều cao chữ giữa hai đầu dòng.
         tilt = 0.06 if is_mrz else 0.12  # MRZ dài và thẻ đã được nắn thẳng
@@ -301,8 +508,8 @@ class Renderer:
     def degrade(self, img):
         r = self.rng
         h, w = img.shape[:2]
-        if r.random() < 0.35:
-            img = cv2.GaussianBlur(img, (0, 0), r.uniform(0.3, 0.022 * h + 0.3))
+        if r.random() < 0.45:
+            img = cv2.GaussianBlur(img, (0, 0), r.uniform(0.3, 0.028 * h + 0.3))
         if r.random() < 0.12:
             k = max(3, int(h * 0.07) | 1)
             kernel = np.zeros((k, k), np.float32)
@@ -376,6 +583,7 @@ def main():
     ap.add_argument('--hard-words', type=Path, default=HERE / 'hard_words.txt')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--workers', type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)))
+    ap.add_argument('--fields', nargs='+', choices=list(FIELD_WEIGHTS), help='chỉ sinh các loại chữ này, vd --fields iden')
     args = ap.parse_args()
 
     if (args.out / 'images').exists() and any((args.out / 'images').iterdir()):
@@ -392,7 +600,10 @@ def main():
     rng = random.Random(args.seed)
     source = TextSource(rng, hard_words)
     Renderer(random.Random(0), args.font_dir)  # báo lỗi thiếu font ngay từ đầu
-    weights = {f: w for f, w in FIELD_WEIGHTS.items() if f != 'hard' or hard_words}
+    weights = {f: w for f, w in FIELD_WEIGHTS.items()
+               if (f != 'hard' or hard_words) and (not args.fields or f in args.fields)}
+    if args.val and not set(weights) - {'hard', 'misc'}:
+        sys.exit("'hard' và 'misc' chỉ dùng cho train; thêm --val 0.")
 
     val_texts, preview, jobs, skipped = set(), {}, [], 0
     for split, total in (('val', args.val), ('train', args.num)):
@@ -402,18 +613,19 @@ def main():
         while len(lines) < total:
             field = rng.choices(fields, [weights[f] for f in fields])[0]
             text = nfc(getattr(source, field)())
+            label = to_label(text)
             if set(text) - vocab:
                 skipped += 1
                 continue
             if split == 'val':
                 if text in hard_words:
                     continue
-                val_texts.add(text)
-            elif text in val_texts:
+                val_texts.add(label)
+            elif label in val_texts:
                 continue
             name = f'images/{split}_{len(lines):07d}_{field}.jpg'
             jobs.append((args.out / name, text, field, rng.getrandbits(64)))
-            lines.append(f'{name}\t{text}\n')
+            lines.append(f'{name}\t{label}\n')
             if split == 'train' and len(preview.setdefault(field, [])) < 4:
                 preview[field].append((field, args.out / name))
         with open(args.out / f'annotation_{split}.txt', 'w', encoding='utf-8', newline='\n') as f:
