@@ -1,6 +1,6 @@
 """
 Giải mã QR trên thẻ:
-- Mặt sau thẻ căn cước (CC, mẫu từ 01/07/2024): lấy số CCCD, nơi cư trú và ngày cấp.
+- Mặt sau thẻ căn cước (CC, mẫu từ 01/07/2024): lấy số CCCD, họ tên, nơi cư trú và ngày cấp.
 - Mặt trước thẻ CCCD gắn chip: lấy số CCCD, họ tên và nơi thường trú.
 
 Chạy hoàn toàn offline: giải mã ảnh tại chỗ, không gọi mạng. Model WeChatQRCode (4 file ~1MB)
@@ -104,13 +104,17 @@ def parse_cccd_qr_details(text: Optional[str], province_codes) -> Dict[str, str]
 
 def parse_cc_qr_details(text: Optional[str], province_codes) -> Dict[str, str]:
     """
-    Nơi cư trú ('address') và ngày cấp ('issue_date', dd/mm/yyyy như in trên thẻ) từ chuỗi QR thẻ CC.
+    Họ tên ('name', in hoa như trên thẻ), nơi cư trú ('address') và ngày cấp ('issue_date', dd/mm/yyyy
+    như in trên thẻ) từ chuỗi QR thẻ CC.
     Trường nào rỗng hoặc không hợp lệ thì không có trong kết quả, để bên gọi giữ giá trị OCR.
     """
     if not is_cc_qr(text, province_codes):
         return {}
     fields = text.split('|')
     details = {}
+    name = _clean_qr_text(fields[2]).upper()
+    if name:
+        details['name'] = name
     address = _clean_qr_text(fields[5])
     if address:
         details['address'] = address

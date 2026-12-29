@@ -159,6 +159,8 @@ API trả về phản hồi JSON với cấu trúc sau:
 
 Trường `mrz` trả về mảng các chuỗi, theo thứ tự các dòng MRZ đọc được trên thẻ. Khi đọc đầy đủ, mảng gồm 3 dòng. Khi không có dữ liệu MRZ, trả về `[]`. Chỉ phân tích `mrz_details` khi có đủ ít nhất 3 dòng.
 
+Với mặt sau thẻ CC, khi giải mã được QR thì `name` là họ tên lấy từ QR (in hoa) và `name_prob` là `1.0`. Không giải mã được QR thì `name` và `name_prob` để rỗng; họ tên không dấu từ MRZ vẫn nằm trong `mrz_details.name`.
+
 Giá trị `type` và `type_new` theo loại thẻ và mặt thẻ:
 
 | Loại thẻ | Mặt thẻ | `type` | `type_new` |

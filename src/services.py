@@ -362,7 +362,7 @@ class IdCardOCRService:
     def _apply_qr_details(field_text: Dict[str, Dict[str, Any]], qr_text: Optional[str], card_side: str) -> None:
         """
         Ghi đè kết quả OCR bằng giá trị trong QR (sửa field_text tại chỗ).
-        - CC mặt sau: nơi cư trú, ngày cấp (id xử lý riêng ở ensure_valid_id).
+        - CC mặt sau: họ tên (mặt này không in, chỉ có trong QR), nơi cư trú, ngày cấp (id xử lý riêng ở ensure_valid_id).
         - CCCD gắn chip mặt trước: số CCCD, họ tên, nơi thường trú.
         Trường không có trong QR, hoặc không đọc được QR, thì giữ nguyên kết quả OCR.
         """
