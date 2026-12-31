@@ -963,6 +963,22 @@ def split_address(address: str, two_level: bool) -> Dict[str, str]:
         "street": ', '.join(street_parts),
     }
 
+def normalize_date(text: str) -> str:
+    """
+    Bổ sung dấu / bị OCR đọc sót trong ngày dd/mm/yyyy, ví dụ "2711/2025" -> "27/11/2025".
+    Chỉ sửa khi có đúng 8 chữ số và ghép thành ngày hợp lệ; còn lại (vd "Không thời hạn",
+    thiếu chữ số) giữ nguyên giá trị OCR, không đoán.
+    """
+    match = re.fullmatch(r'\s*([0-9]{2})[/\s]*([0-9]{2})[/\s]*([0-9]{4})\s*', text)
+    if not match:
+        return text
+    day, month, year = match.groups()
+    try:
+        datetime.date(int(year), int(month), int(day))
+    except ValueError:
+        return text
+    return f'{day}/{month}/{year}'
+
 def normalize_sex(text: str) -> str:
     """
     Chuẩn hoá giới tính OCR về đúng "Nam" / "Nữ" (thẻ in hoa hoặc thường tuỳ mẫu; OCR có thể mất dấu).
@@ -1040,6 +1056,8 @@ def map_text2card(fieldname_text: Dict[str, Dict[str, Any]], require_type: str, 
                 average_score+=score
                 cnt+=1
         data['sex'] = normalize_sex(data['sex'])
+        for date_field in ('dob', 'doe', 'issue_date'):
+            data[date_field] = normalize_date(data[date_field])
         # Parse MRZ sau vòng lặp để có nơi đăng ký khai sinh ('home', chỉ mặt sau thẻ CC) làm gợi ý mã tỉnh.
         # Parse cả khi thiếu dòng: parse_mrz tự nhận diện từng dòng theo nội dung.
         birth_place = data.get('home') if require_side == 'back' else None
